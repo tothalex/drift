@@ -2818,7 +2818,7 @@ impl App {
     /// `|`: flip the code pane between the inline diff and the
     /// side-by-side one. Only the layout changes — the rows, the cursor
     /// and every selection stay. The wheel offset is dropped: it counts
-    /// flat rows in one layout and visual rows in the other.
+    /// flat rows in one layout and split rows in the other.
     fn toggle_split(&mut self) {
         self.diff_layout = self.diff_layout.other();
         self.code.view_offset = 0;

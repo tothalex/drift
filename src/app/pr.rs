@@ -647,7 +647,7 @@ mod tests {
         assert!(added > removed + 1);
         let flats: Vec<FlatLine> = view.flat_lines().collect();
         let split = split_rows(&flats);
-        // …and they still share one visual row, the thread right under it.
+        // …and they still share one split row, the thread right under it.
         assert_eq!(
             split[1],
             SplitRow::Pair {

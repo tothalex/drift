@@ -47,7 +47,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, header: Rect, content: Rect, halve
                 .collect();
             Some((index, wrapped))
         };
-        // The screen rows of one visual row, with their row map entries.
+        // The screen rows of one split row, with their row map entries.
         let build = |at: usize| -> Vec<(Line<'static>, RowEntry)> {
             match rows[at] {
                 SplitRow::Full(index) => {
@@ -87,7 +87,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, header: Rect, content: Rect, halve
     frame.render_widget(Paragraph::new(lines), content);
 }
 
-/// The visual row that puts about half the pane above `cursor`: walk up
+/// The split row that puts about half the pane above `cursor`: walk up
 /// while the rows above it still fit in that half.
 fn centered_top(height_of: impl Fn(usize) -> usize, cursor: usize, pane: usize) -> usize {
     let mut top = cursor;
@@ -103,7 +103,7 @@ fn centered_top(height_of: impl Fn(usize) -> usize, cursor: usize, pane: usize) 
     top
 }
 
-/// The window's first visual row: the wheel offsets the centered row,
+/// The window's first split row: the wheel offsets the centered row,
 /// and a row pinned by a click overrides both.
 fn scrolled_top(centered: usize, offset: isize, pinned: Option<usize>, total: usize) -> usize {
     pinned

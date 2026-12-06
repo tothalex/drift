@@ -165,9 +165,9 @@ impl FileView {
     }
 }
 
-/// One visual row of the side-by-side layout, naming the flat rows it
-/// shows. The layout is a projection for display only: the cursor,
-/// selections and every index stay on flat rows.
+/// One row of the side-by-side layout — a split row — naming the flat
+/// rows it shows. The layout is a projection for display only: the
+/// cursor, selections and every index stay on flat rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SplitRow {
     /// A flat row spanning both halves: a separator, a fold, or a row of
@@ -182,12 +182,12 @@ pub enum SplitRow {
     },
 }
 
-/// Project the flat rows onto side-by-side visual rows; every flat row
-/// lands in exactly one. Pairing is positional within a change, the
+/// Project the flat rows onto split rows; every flat row lands in
+/// exactly one. Pairing is positional within a change, the
 /// correspondence the word-level emphasis uses. Review threads are
 /// spliced under the line they anchor to, which can put one between a
 /// removed run and its added run: the pairing looks through thread rows,
-/// and each follows the visual row of the line it hangs under.
+/// and each follows the split row of the line it hangs under.
 pub fn split_rows(flats: &[FlatLine<'_>]) -> Vec<SplitRow> {
     let kind = |at: usize| match flats.get(at) {
         Some(FlatLine::Line(ViewLine::Diff { line, .. })) => Some(line.kind),
@@ -254,7 +254,7 @@ pub fn split_rows(flats: &[FlatLine<'_>]) -> Vec<SplitRow> {
     rows
 }
 
-/// The visual row holding each flat row: `split_row_of(rows, n)[flat]`
+/// The split row holding each flat row: `split_row_of(rows, n)[flat]`
 /// indexes `rows`.
 pub fn split_row_of(rows: &[SplitRow], flat_len: usize) -> Vec<usize> {
     let mut row_of = vec![0; flat_len];
@@ -409,7 +409,7 @@ mod tests {
         SplitRow::Pair { left, right }
     }
 
-    /// The flat rows a visual row shows, each once.
+    /// The flat rows a split row shows, each once.
     fn flats_of(row: SplitRow) -> Vec<usize> {
         match row {
             SplitRow::Full(flat) => vec![flat],

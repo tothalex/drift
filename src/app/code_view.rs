@@ -59,7 +59,7 @@ impl RowEntry {
     }
 
     /// A view line this row shows — the left one where there are two,
-    /// which share a visual row either way.
+    /// which share a split row either way.
     pub fn line(self) -> usize {
         let seg = match self {
             RowEntry::Full(seg) => Some(seg),
@@ -323,8 +323,8 @@ mod tests {
 
     #[test]
     fn a_full_row_reads_like_the_old_pair() {
-        // The formula `position_to_text` used before entries could
-        // name two halves.
+        // A row's start counts the gutter's chars; a column counts its
+        // cells. Both come off before the two add up.
         let gutter = CODE_GUTTER as usize;
         for start in [0usize, 6, 80, 154] {
             for col in [0u16, 3, 6, 7, 40, 200] {
@@ -374,7 +374,7 @@ mod tests {
     #[test]
     fn a_row_below_the_map_reads_as_the_last_one() {
         let mut code = CodeView::new();
-        // No rows yet: the pointer still resolves, as it always did.
+        // No rows yet: the pointer still resolves.
         assert_eq!(code.text_at(3, 10), (0, 4));
         code.row_map = vec![RowEntry::Full((5, 0)), RowEntry::Full((6, 0))];
         assert_eq!(code.text_at(1, 10), (6, 4));
