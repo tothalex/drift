@@ -5,6 +5,7 @@
 //! cursor keys at the file tree or the code view. Everything else stays
 //! global — no modes, no prefixes.
 
+pub mod blame;
 pub mod code_view;
 pub mod commit;
 pub mod compose;
@@ -50,6 +51,7 @@ use crate::vcs::model::{
 };
 use crate::vcs::{self, Vcs};
 
+use blame::BlameState;
 use code_view::{CodeView, TextPos};
 use compose::{Compose, ComposeKind};
 use panes::PaneLayout;
@@ -219,6 +221,8 @@ pub struct App {
     /// is: its message is the tree's virtual commit entry, and its
     /// subject rides in the status bar.
     scoped_commit: Option<CommitDetail>,
+    /// Blame for the header readout and the history panel.
+    blame: BlameState,
     /// Editor command template ({file}/{line} placeholders).
     editor: String,
     /// The `[agent]` config: sending code to an AI agent pane.
@@ -326,6 +330,7 @@ impl App {
             spinner_running: Arc::new(AtomicBool::new(false)),
             pr: None,
             scoped_commit: None,
+            blame: BlameState::default(),
             editor: config.editor,
             agent_config: config.agent,
             agent_last: None,
@@ -685,6 +690,10 @@ impl App {
                     {
                         self.cache.insert_if_absent(file.path.clone(), view);
                     }
+                    Ok(())
+                }
+                AppEvent::BlameReady { epoch, path, blame } => {
+                    self.blame.finish(epoch, path, blame);
                     Ok(())
                 }
                 AppEvent::FsChanged { paths, meta } => {
@@ -2744,6 +2753,7 @@ impl App {
         self.current = None;
         self.code.reset_for_new_view();
         self.cache.reset();
+        self.blame.reset();
         self.sync_current()?;
         self.start_prefetch();
         Ok(())
@@ -2848,6 +2858,7 @@ impl App {
         self.nav
             .rebuild_preserving(self.build_tree(), self.tree_viewport());
         self.cache.reset();
+        self.blame.reset();
         self.restore_place(current_path, lineno)?;
         self.start_prefetch();
         Ok(())
@@ -2935,6 +2946,10 @@ impl App {
         self.scan.inflight = false;
         match result {
             Ok(scan) => {
+                if blame::sides_moved(&self.cmp, &scan.cmp) {
+                    self.blame.reset();
+                }
+                self.blame.at_tip(scan.tip);
                 self.cmp = scan.cmp;
                 self.drop_stale_checks(scan.stale);
                 self.apply_refresh(scan.files)?;
@@ -2957,8 +2972,12 @@ impl App {
         self.nav
             .rebuild_preserving(self.build_tree(), self.tree_viewport());
         let dirty = std::mem::take(&mut self.scan.dirty_paths);
+        let edited = vcs::blame::reads_worktree(&self.cmp);
         for path in &dirty {
             self.cache.remove(path);
+            if edited {
+                self.blame.touch(path);
+            }
         }
         let live: HashSet<&Path> = self.files.iter().map(|f| f.path.as_path()).collect();
         self.cache.retain(|path| live.contains(path));
@@ -3464,7 +3483,13 @@ fn scan_status(
         Err(err) => return Err(err.to_string()),
     };
     let stale = review::stale(vcs.as_ref(), &cmp, &files, checks);
-    Ok(Scan { cmp, files, stale })
+    let tip = vcs.work_tip(&cmp);
+    Ok(Scan {
+        cmp,
+        files,
+        stale,
+        tip,
+    })
 }
 
 /// Rows of an agent prompt: when any row is an actual change, every row
