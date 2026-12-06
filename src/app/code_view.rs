@@ -116,12 +116,12 @@ impl DiffLayout {
 
     /// What `|` reports: the layout now on, and — when that is split but
     /// a code pane `pane_width` cells wide cannot hold two halves — why
-    /// the pane still reads inline.
+    /// the pane still reads inline. That case only arises in a narrow
+    /// terminal, where the status bar clips a notice at its edge: what
+    /// the pane shows comes first and the text stays short.
     pub fn notice(self, pane_width: u16) -> String {
         if self == DiffLayout::Split && code_halves(pane_width).is_none() {
-            return format!(
-                "diff: split needs a {MIN_SPLIT_WIDTH}-column pane, this one has {pane_width} — showing inline"
-            );
+            return format!("diff: inline (split needs {MIN_SPLIT_WIDTH} cols, has {pane_width})");
         }
         format!("diff: {}", self.name())
     }
@@ -428,6 +428,15 @@ mod tests {
         assert_eq!(code.view_offset, 12);
         code.drawing_split(false);
         assert_eq!(code.view_offset, 0);
+    }
+
+    #[test]
+    fn the_narrow_pane_notice_leads_with_the_layout_on_screen() {
+        // The status bar clips a notice at the terminal's edge, and this
+        // one only shows in a narrow terminal.
+        let narrow = DiffLayout::Split.notice(38);
+        assert!(narrow.starts_with("diff: inline"), "{narrow}");
+        assert!(narrow.len() <= 44, "{narrow}");
     }
 
     #[test]
