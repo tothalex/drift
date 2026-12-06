@@ -201,15 +201,22 @@ fn backend_of(pid: u32, tree: &HashMap<u32, (u32, &str)>) -> Option<&'static Bac
 }
 
 /// pid → (parent, process basename), from `ps -A -o pid=,ppid=,comm=`.
+/// The command is the rest of the row: a path may hold spaces, and its
+/// basename is the name only when the whole of it is read.
 fn parse_ancestry(processes: &str) -> HashMap<u32, (u32, &str)> {
     processes
         .lines()
         .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let pid = fields.next()?.parse().ok()?;
-            let parent = fields.next()?.parse().ok()?;
-            let command = fields.next()?;
-            Some((pid, (parent, command.rsplit('/').next().unwrap_or(command))))
+            let (pid, rest) = line.trim_start().split_once(char::is_whitespace)?;
+            let (parent, command) = rest.trim_start().split_once(char::is_whitespace)?;
+            let command = command.trim();
+            Some((
+                pid.parse().ok()?,
+                (
+                    parent.parse().ok()?,
+                    command.rsplit('/').next().unwrap_or(command),
+                ),
+            ))
         })
         .collect()
 }
@@ -454,6 +461,23 @@ mod tests {
             backend_of(3001, &tree).map(|def| def.backend),
             Some(Backend::Tmux)
         );
+    }
+
+    /// A Rex pane. The server sits under "Application Support", so its
+    /// path holds spaces; the pane's shell hangs off it through `login`.
+    const REX_PROCESSES: &str = "\
+ 6000     1 /Users/me/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex
+ 6001  6000 /usr/bin/login
+ 6002  6001 -fish
+ 6003  6002 drift";
+
+    /// The command is the rest of the row, not its next word.
+    #[test]
+    fn a_command_path_with_spaces_keeps_its_basename() {
+        let tree = parse_ancestry(REX_PROCESSES);
+        assert_eq!(tree.get(&6000), Some(&(1, "rex")));
+        assert_eq!(tree.get(&6001), Some(&(6000, "login")));
+        assert_eq!(tree.get(&6002), Some(&(6001, "-fish")));
     }
 
     #[test]
