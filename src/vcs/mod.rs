@@ -1,6 +1,7 @@
 //! The VCS abstraction: providers implement [`Vcs`], the rest of the app
 //! consumes [`model`] types and never sees a concrete VCS.
 
+pub mod blame;
 pub mod generated;
 pub mod gitoxide;
 pub mod model;

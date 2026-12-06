@@ -85,6 +85,42 @@ impl CommitDetail {
     }
 }
 
+/// A commit as blame names it: who last changed a line, and when.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlameCommit {
+    pub id: RevisionId,
+    /// Abbreviated id for display.
+    pub short_id: String,
+    pub author: String,
+    /// Author time in unix seconds.
+    pub time: i64,
+    /// First line of the commit message.
+    pub summary: String,
+}
+
+/// What blame knows about one line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// The commit that last changed the line: an index into
+    /// [`Blame::commits`].
+    Commit(u32),
+    /// The line is in the working tree only.
+    NotCommitted,
+    /// Blame does not reach the line.
+    Unknown,
+}
+
+/// Who last changed each line of a changed file, on both sides of its
+/// diff. A side blame could not read is empty.
+#[derive(Debug, Clone, Default)]
+pub struct Blame {
+    pub commits: Vec<BlameCommit>,
+    /// Per old-side line, first line first.
+    pub old: Vec<Origin>,
+    /// Per new-side line, first line first.
+    pub new: Vec<Origin>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileStatus {
     Added,
