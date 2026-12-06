@@ -8,6 +8,9 @@
 //! `process` reports the resolved executable: a versioned Claude Code
 //! install is named "2.1.337", where `argv0` still says the `claude` it
 //! was launched as. Names are read from `argv0` first for that reason.
+//! It also reports only what holds the terminal and what started that,
+//! so an agent whose launcher stays in front of it — npm's codex is a
+//! child of `node` — is looked up in `ps`, below the process Rex named.
 //!
 //! The prompt goes in with `rex send`, which types raw bytes: a newline
 //! stays a newline, and Claude Code keeps a multi-line prompt whole and
@@ -20,12 +23,13 @@
 //! report their state to the terminal with OSC 7501, and the block's
 //! `program_status` method reads it back.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
 
-use super::{AGENT_NAMES, AgentTarget, Bridge, Place, run_cli, short_path};
+use super::{AGENT_NAMES, AgentTarget, Bridge, Place, parse_ancestry, run_cli, short_path};
 
 /// Rex sets this in every terminal — the "you are inside Rex" marker.
 pub(super) const INSIDE_ENV: &str = "REX_BLOCK";
@@ -66,7 +70,11 @@ impl Bridge for Rex {
         let panes = panes_of(&sessions, |session| {
             self.call(&["window", "ls", "-s", &session.session_id, "--json"])
         })?;
-        let probes = settle(self.probe_all(&panes))?;
+        // One process snapshot serves every pane. Without it only the
+        // agents behind a launcher go unseen, so its failure is no error.
+        let processes = run_cli("ps", &["-A", "-o", "pid=,ppid=,comm="]).unwrap_or_default();
+        let tree = parse_ancestry(&processes);
+        let probes = settle(self.probe_all(&panes, &tree))?;
         Ok(resolve_targets(&panes, probes, self.own_block.as_deref()))
     }
 
@@ -89,13 +97,17 @@ impl Rex {
     /// One `rex` call per pane, side by side: each costs about 30 ms, and
     /// a dozen panes in a row would stall the `s` key. Drift's own pane
     /// is not asked.
-    fn probe_all(&self, panes: &[Pane]) -> Vec<Option<Result<Option<Probe>>>> {
+    fn probe_all(
+        &self,
+        panes: &[Pane],
+        tree: &HashMap<u32, (u32, &str)>,
+    ) -> Vec<Option<Result<Option<Probe>>>> {
         std::thread::scope(|scope| {
             let handles: Vec<_> = panes
                 .iter()
                 .map(|pane| {
                     (Some(pane.block.as_str()) != self.own_block.as_deref())
-                        .then(|| scope.spawn(|| self.probe(pane)))
+                        .then(|| scope.spawn(|| self.probe(pane, tree)))
                 })
                 .collect();
             handles
@@ -107,7 +119,7 @@ impl Rex {
 
     /// The agent in a pane, if one runs there. Only an agent's status is
     /// worth a second call.
-    fn probe(&self, pane: &Pane) -> Result<Option<Probe>> {
+    fn probe(&self, pane: &Pane, tree: &HashMap<u32, (u32, &str)>) -> Result<Option<Probe>> {
         let method = |name| {
             self.call(&[
                 "block",
@@ -119,7 +131,9 @@ impl Rex {
                 name,
             ])
         };
-        let Some((agent, cwd)) = agent_in(&method("process")?) else {
+        let process = method("process")?;
+        let Some((agent, cwd)) = agent_in(&process).or_else(|| launched_agent_in(&process, tree))
+        else {
             return Ok(None);
         };
         let status = method("program_status")
@@ -262,6 +276,8 @@ struct Processes {
 #[derive(Deserialize)]
 struct Process {
     #[serde(default)]
+    pid: Option<u32>,
+    #[serde(default)]
     name: Option<String>,
     #[serde(default)]
     invoked_path: Option<String>,
@@ -287,6 +303,43 @@ fn agent_in(process_json: &str) -> Option<(&'static str, PathBuf)> {
                 .find_map(|command| agent_named(command))?;
             Some((agent, PathBuf::from(process.cwd.as_deref().unwrap_or(""))))
         })
+}
+
+/// The agent a launcher started and stays in front of, from the
+/// `ps -A -o pid=,ppid=,comm=` table: whichever known name sits below
+/// the foreground process, as the tmux bridge finds it. Rex gives no
+/// directory for it, so it works where its launcher does.
+fn launched_agent_in(
+    process_json: &str,
+    tree: &HashMap<u32, (u32, &str)>,
+) -> Option<(&'static str, PathBuf)> {
+    let reply: Processes = serde_json::from_str(process_json.trim()).ok()?;
+    let launcher = reply.foreground?;
+    let above = launcher.pid?;
+    // The lowest pid, so two agents under one launcher always resolve
+    // to the same one.
+    let (_, agent) = tree
+        .iter()
+        .filter_map(|(&pid, &(_, name))| Some((pid, agent_named(name)?)))
+        .filter(|&(pid, _)| descends_from(pid, above, tree))
+        .min_by_key(|&(pid, _)| pid)?;
+    Some((agent, PathBuf::from(launcher.cwd.as_deref().unwrap_or(""))))
+}
+
+/// Whether `ancestor` is somewhere above `pid`. The bound is only so a
+/// malformed table cannot spin.
+fn descends_from(pid: u32, ancestor: u32, tree: &HashMap<u32, (u32, &str)>) -> bool {
+    let mut at = pid;
+    for _ in 0..64 {
+        let Some(&(parent, _)) = tree.get(&at) else {
+            return false;
+        };
+        if parent == ancestor {
+            return true;
+        }
+        at = parent;
+    }
+    false
 }
 
 /// The agent a command names, if any, by its basename.
@@ -450,6 +503,22 @@ mod tests {
     const CODEX_EDITING: &str = r#"{"foreground":{"pid":402,"name":"nvim","argv0":"nvim","cwd":"/tmp"},
         "ancestors":[{"pid":401,"name":"codex","argv0":"codex","cwd":"/work"},{"pid":400,"name":"zsh","argv0":"-zsh"}]}"#;
 
+    /// npm's codex: `node` holds the terminal and the agent is its
+    /// child, so Rex names only the launcher.
+    const LAUNCHER: &str = r#"{"foreground":{"pid":501,"name":"node","argv0":"node","cwd":"/work"},
+        "ancestors":[{"pid":500,"name":"zsh","argv0":"-zsh","cwd":"/work"}]}"#;
+
+    /// `ps` beside that reply: the agent two forks under the launcher,
+    /// and another pane's launcher with an agent of its own.
+    const LAUNCHED: &str = "\
+  500     1 -zsh
+  501   500 node
+  502   501 /bin/sh
+  503   502 /usr/local/lib/node_modules/@openai/codex/vendor/codex
+  600     1 -zsh
+  601   600 node
+  602   601 /usr/local/bin/aider";
+
     fn sessions() -> Vec<Session> {
         parse_sessions(SESSIONS).unwrap()
     }
@@ -579,6 +648,31 @@ mod tests {
         assert_eq!(
             agent_in(CODEX_EDITING),
             Some(("codex", PathBuf::from("/work")))
+        );
+    }
+
+    #[test]
+    fn an_agent_behind_a_launcher_is_found_below_it() {
+        assert_eq!(agent_in(LAUNCHER), None, "Rex names only the launcher");
+        assert_eq!(
+            launched_agent_in(LAUNCHER, &parse_ancestry(LAUNCHED)),
+            Some(("codex", PathBuf::from("/work")))
+        );
+    }
+
+    #[test]
+    fn a_launcher_claims_only_what_it_started() {
+        // Another pane's agent is in the table; this launcher's is not.
+        let others = "  501   500 node\n  601   600 node\n  602   601 aider";
+        assert_eq!(launched_agent_in(LAUNCHER, &parse_ancestry(others)), None);
+        // An agent parented to itself must not spin the walk.
+        let cyclic = "  501   500 node\n  700   701 codex\n  701   700 sh";
+        assert_eq!(launched_agent_in(LAUNCHER, &parse_ancestry(cyclic)), None);
+        // No process table at all: nothing below anything.
+        assert_eq!(launched_agent_in(LAUNCHER, &HashMap::new()), None);
+        assert_eq!(
+            launched_agent_in("not json", &parse_ancestry(LAUNCHED)),
+            None
         );
     }
 
