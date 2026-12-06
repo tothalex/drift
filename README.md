@@ -105,6 +105,17 @@ base branch, kept live as you edit:
   lines accented so the change stays findable, and the cursor still on
   the line you pressed it. `[` and `]` walk the enclosing blocks
   outward and back in; `w` again (or Esc) returns to the diff.
+- Press `i` for blame in the code pane's header: the commit that last
+  changed the line under the cursor — id, author, age, subject —
+  following the cursor as it moves. It is the commit `git blame` names,
+  whatever the review is measured against: a line a branch commit added
+  names that commit, and only a line that is in no commit reads
+  `not committed yet`. `I` opens that line's history in a side panel:
+  the commits that changed it, newest first and twenty at most, with the
+  full message of the one under the cursor. Enter reviews that commit on
+  its own, cursor on the line; `B` picks the scope back. Local reviews
+  only — a pull request has its own history — and a file git does not
+  diff as text (`-diff` or `binary` in `.gitattributes`) has no blame.
 - Changed lines are marked by gutter accents and word-level emphasis on
   the exact edit.
 - Long lines wrap at the pane edge (vim-style, hanging behind the

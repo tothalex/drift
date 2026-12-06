@@ -49,7 +49,10 @@ pub fn draw(frame: &mut Frame, app: &mut App, header: Rect, content: Rect) {
             Style::default().fg(theme.removed),
         ));
     }
-    frame.render_widget(Paragraph::new(Line::from(header_spans)), header);
+    let header_line = Line::from(header_spans);
+    let used = header_line.width() as u16;
+    frame.render_widget(Paragraph::new(header_line), header);
+    super::blame::draw_readout(frame, app, header, used);
 
     let dim = Style::default().fg(theme.muted);
     let mouse_sel = app.code.mouse_selection();

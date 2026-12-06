@@ -25,6 +25,8 @@ pub enum Action {
     ScopeWiden,
     ScopeNarrow,
     Peek,
+    Blame,
+    BlameHistory,
     Search,
     NextMatch,
     PrevMatch,
@@ -69,6 +71,8 @@ pub const KEY_DEFAULTS: &[(&str, Action, &[&str])] = &[
     ("scope_widen", Action::ScopeWiden, &["["]),
     ("scope_narrow", Action::ScopeNarrow, &["]"]),
     ("peek", Action::Peek, &["w"]),
+    ("blame", Action::Blame, &["i"]),
+    ("blame_history", Action::BlameHistory, &["I"]),
     ("search", Action::Search, &["/"]),
     ("next_match", Action::NextMatch, &["n"]),
     ("prev_match", Action::PrevMatch, &["N"]),
@@ -226,6 +230,10 @@ const HELP: &[(&[Action], &str)] = &[
     ),
     (&[Action::Peek], "peek the block's new version"),
     (
+        &[Action::Blame, Action::BlameHistory],
+        "blame the line in the header / list its history",
+    ),
+    (
         &[Action::ToggleCollapse],
         "collapse / expand unchanged lines",
     ),
@@ -335,6 +343,19 @@ mod tests {
         assert_eq!(
             map.action_for(KeyCode::Char('T'), KeyModifiers::NONE),
             Some(Action::ToggleThread)
+        );
+    }
+
+    #[test]
+    fn the_blame_keys_resolve() {
+        let map = Keymap::default();
+        assert_eq!(
+            map.action_for(KeyCode::Char('i'), KeyModifiers::NONE),
+            Some(Action::Blame)
+        );
+        assert_eq!(
+            map.action_for(KeyCode::Char('I'), KeyModifiers::NONE),
+            Some(Action::BlameHistory)
         );
     }
 

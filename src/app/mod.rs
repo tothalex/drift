@@ -5,6 +5,7 @@
 //! cursor keys at the file tree or the code view. Everything else stays
 //! global — no modes, no prefixes.
 
+pub mod blame;
 pub mod code_view;
 pub mod commit;
 pub mod compose;
@@ -44,12 +45,14 @@ use crate::processor::view::{FileView, FlatLine, ViewLine, char_to_byte};
 use crate::theme::Theme;
 use crate::tree::{FileTree, Layout};
 use crate::ui::CODE_GUTTER;
+use crate::vcs::blame::Source;
 use crate::vcs::model::{
-    ChangedFile, CommitDetail, CommitInfo, Comparison, FileDiff, LineKind, RevisionId, Scope,
-    WorktreeStats,
+    ChangedFile, CommitDetail, CommitInfo, Comparison, FileDiff, LineCommit, LineKind, RevisionId,
+    Scope, WorktreeStats,
 };
 use crate::vcs::{self, Vcs};
 
+use blame::{BlameState, HistoryPicker, Readout};
 use code_view::{CodeView, TextPos};
 use compose::{Compose, ComposeKind};
 use panes::PaneLayout;
@@ -219,6 +222,8 @@ pub struct App {
     /// is: its message is the tree's virtual commit entry, and its
     /// subject rides in the status bar.
     scoped_commit: Option<CommitDetail>,
+    /// Blame for the header readout and the history panel.
+    blame: BlameState,
     /// Editor command template ({file}/{line} placeholders).
     editor: String,
     /// The `[agent]` config: sending code to an AI agent pane.
@@ -326,6 +331,7 @@ impl App {
             spinner_running: Arc::new(AtomicBool::new(false)),
             pr: None,
             scoped_commit: None,
+            blame: BlameState::default(),
             editor: config.editor,
             agent_config: config.agent,
             agent_last: None,
@@ -381,6 +387,18 @@ impl App {
 
     pub fn picker(&self) -> Option<&Picker> {
         self.picker.as_ref()
+    }
+
+    /// What the code pane's header says about the line under the
+    /// cursor. Local reviews only: a pull request's sides are the
+    /// forge's, not this repository's history.
+    pub fn blame_readout(&self) -> Readout<'_> {
+        match self.current_file() {
+            Some(file) if self.pr.is_none() => {
+                blame::readout(&self.blame, &self.cmp, file, self.line_at_cursor())
+            }
+            _ => Readout::Hidden,
+        }
     }
 
     /// The open peek, if any.
@@ -666,6 +684,7 @@ impl App {
         }
         while !self.quit {
             self.update_lang_prompt();
+            self.ensure_blame();
             terminal.draw(|frame| crate::ui::draw(frame, self))?;
             let result = match self.events_rx.recv()? {
                 AppEvent::Input(Event::Key(key)) if key.kind == KeyEventKind::Press => {
@@ -685,6 +704,14 @@ impl App {
                     {
                         self.cache.insert_if_absent(file.path.clone(), view);
                     }
+                    Ok(())
+                }
+                AppEvent::BlameReady { epoch, path, blame } => {
+                    self.blame.finish(epoch, path, blame);
+                    Ok(())
+                }
+                AppEvent::LineHistoryReady { seq, steps } => {
+                    self.on_line_history(seq, steps);
                     Ok(())
                 }
                 AppEvent::FsChanged { paths, meta } => {
@@ -939,6 +966,9 @@ impl App {
             Action::ScopeWiden => self.adjust_scope(count)?,
             Action::ScopeNarrow => self.adjust_scope(-count)?,
             Action::Peek => self.open_peek(),
+            Action::Blame | Action::BlameHistory if self.pr.is_some() => self.notice_local_only(),
+            Action::Blame => self.toggle_blame(),
+            Action::BlameHistory => self.open_line_history(),
             Action::Search => {
                 self.search_query_mut().clear();
                 self.search_input = true;
@@ -1249,6 +1279,11 @@ impl App {
                         self.open_agent_compose(picker.targets, picker.cursor, picker.ctx);
                     }
                     Some(Picker::Agent(_)) => {}
+                    Some(Picker::History(panel)) => match panel.steps.get(panel.cursor).cloned() {
+                        Some(step) => self.review_line_commit(step)?,
+                        // Nothing to pick yet: the panel stays up.
+                        None => self.picker = Some(Picker::History(panel)),
+                    },
                     None => {}
                 }
             }
@@ -1643,6 +1678,133 @@ impl App {
             .position(|(scope, _)| *scope == self.cmp.scope)
             .unwrap_or(0);
         self.picker = Some(Picker::Scope(ScopePicker { entries, cursor }));
+    }
+
+    // --- blame ---
+
+    /// `i`: show or hide the blame readout in the code pane's header.
+    fn toggle_blame(&mut self) {
+        self.blame.on = !self.blame.on;
+        let state = if self.blame.on { "on" } else { "off" };
+        self.notice = Some(format!("blame: {state}"));
+    }
+
+    /// Start blaming the shown file when the readout wants it. Runs
+    /// before every draw, so the readout follows navigation and edits
+    /// by itself; nothing is computed while it is off.
+    fn ensure_blame(&mut self) {
+        if !self.blame.on || self.pr.is_some() {
+            return;
+        }
+        let Some(file) = self.current.and_then(|index| self.files.get(index)) else {
+            return;
+        };
+        if !blame::has_history(file) || self.virtual_name(file).is_some() {
+            return;
+        }
+        if let Some(epoch) = self.blame.begin(&file.path) {
+            blame::spawn_blame(
+                self.events_tx.clone(),
+                self.vcs.root().to_path_buf(),
+                self.cmp.clone(),
+                file.clone(),
+                epoch,
+            );
+        }
+    }
+
+    /// `I`: list the commits behind the line under the cursor, on the
+    /// side its row is blamed on. The panel opens at once; the walk
+    /// fills it in.
+    fn open_line_history(&mut self) {
+        let row = match self.line_at_cursor() {
+            Some(FlatLine::Line(ViewLine::Diff { line, .. })) => Some(line.clone()),
+            _ => None,
+        };
+        let (Some(file), Some(line)) = (self.current_file().cloned(), row) else {
+            self.notice = Some("no line to blame here".to_string());
+            return;
+        };
+        let (path, lineno) = match vcs::blame::source(&self.cmp, &file, &line) {
+            Source::Old(lineno) => (file.old_path.as_ref().unwrap_or(&file.path), lineno),
+            Source::New(lineno) => (&file.path, lineno),
+            Source::NotCommitted => return self.notice_not_committed(),
+        };
+        let title = format!("{}:{lineno}", path.display());
+        let seq = self.blame.next_history_seq();
+        self.picker = Some(Picker::History(HistoryPicker::loading(title, seq)));
+        blame::spawn_line_history(
+            self.events_tx.clone(),
+            self.vcs.root().to_path_buf(),
+            self.cmp.clone(),
+            file,
+            line,
+            seq,
+        );
+    }
+
+    /// The walk's answer. A line only the walk could tell is in no
+    /// commit — the working tree's, under all changes — closes the
+    /// panel with the notice the other such lines get at once.
+    fn on_line_history(&mut self, seq: u64, steps: Option<Vec<LineCommit>>) {
+        let Some(Picker::History(panel)) = &mut self.picker else {
+            return;
+        };
+        if panel.seq != seq {
+            return;
+        }
+        match steps {
+            Some(steps) => {
+                panel.steps = steps;
+                panel.loading = false;
+            }
+            None => {
+                self.picker = None;
+                self.clear_picker_search();
+                self.notice_not_committed();
+            }
+        }
+    }
+
+    fn notice_not_committed(&mut self) {
+        self.notice = Some(format!("this line is {}", blame::NOT_COMMITTED));
+    }
+
+    fn notice_local_only(&mut self) {
+        self.notice = Some("blame reads local history — not a pull request's".to_string());
+    }
+
+    /// Review the commit a history step names — the scope picker's
+    /// single-commit review — opened on the step's file and line.
+    fn review_line_commit(&mut self, step: LineCommit) -> Result<()> {
+        // A pull request that finished loading under the open panel
+        // owns the file list now; a local scope would replace it.
+        if self.pr.is_some() {
+            self.notice_local_only();
+            return Ok(());
+        }
+        self.set_scope(Scope::Commit(step.commit.id.clone()))?;
+        let row = self
+            .files
+            .iter()
+            .position(|file| file.path == step.path)
+            .and_then(|index| self.nav.row_of_file(index));
+        if let Some(row) = row {
+            self.nav.set_cursor(row, self.tree_viewport());
+            self.sync_current()?;
+            let line = self
+                .current_view()
+                .and_then(|view| view.row_of_lineno(step.lineno));
+            if let Some(line) = line {
+                self.code.place_cursor(line);
+            }
+            self.focus = Pane::Code;
+        }
+        self.notice = Some(format!(
+            "reviewing {} — B picks the scope back",
+            step.commit.short_id
+        ));
+        Ok(())
     }
 
     // --- pull-request integration ---
@@ -2744,6 +2906,7 @@ impl App {
         self.current = None;
         self.code.reset_for_new_view();
         self.cache.reset();
+        self.blame.reset();
         self.sync_current()?;
         self.start_prefetch();
         Ok(())
@@ -2848,6 +3011,7 @@ impl App {
         self.nav
             .rebuild_preserving(self.build_tree(), self.tree_viewport());
         self.cache.reset();
+        self.blame.reset();
         self.restore_place(current_path, lineno)?;
         self.start_prefetch();
         Ok(())
@@ -2935,6 +3099,10 @@ impl App {
         self.scan.inflight = false;
         match result {
             Ok(scan) => {
+                if blame::sides_moved(&self.cmp, &scan.cmp) {
+                    self.blame.reset();
+                }
+                self.blame.at_tip(scan.tip);
                 self.cmp = scan.cmp;
                 self.drop_stale_checks(scan.stale);
                 self.apply_refresh(scan.files)?;
@@ -2957,8 +3125,12 @@ impl App {
         self.nav
             .rebuild_preserving(self.build_tree(), self.tree_viewport());
         let dirty = std::mem::take(&mut self.scan.dirty_paths);
+        let edited = vcs::blame::reads_worktree(&self.cmp);
         for path in &dirty {
             self.cache.remove(path);
+            if edited {
+                self.blame.touch(path);
+            }
         }
         let live: HashSet<&Path> = self.files.iter().map(|f| f.path.as_path()).collect();
         self.cache.retain(|path| live.contains(path));
@@ -3464,7 +3636,13 @@ fn scan_status(
         Err(err) => return Err(err.to_string()),
     };
     let stale = review::stale(vcs.as_ref(), &cmp, &files, checks);
-    Ok(Scan { cmp, files, stale })
+    let tip = vcs.work_tip(&cmp);
+    Ok(Scan {
+        cmp,
+        files,
+        stale,
+        tip,
+    })
 }
 
 /// Rows of an agent prompt: when any row is an actual change, every row
@@ -3593,6 +3771,84 @@ mod tests {
         let root = app.canonical_root();
         app.switch_worktree(&root, None).unwrap();
         assert!(app.review.contains(Path::new("src/live.rs")));
+    }
+
+    fn history_panel(app: &mut App) -> u64 {
+        let seq = app.blame.next_history_seq();
+        let panel = HistoryPicker::loading("src/lib.rs:1".to_string(), seq);
+        app.picker = Some(Picker::History(panel));
+        seq
+    }
+
+    #[test]
+    fn a_line_in_no_commit_closes_the_history_panel_and_its_search() {
+        let mut app = two_branch_app();
+        let seq = history_panel(&mut app);
+        // `/` typed ahead of the walk's answer.
+        app.picker_search_input = true;
+        app.on_line_history(seq, None);
+        assert!(app.picker.is_none());
+        assert!(!app.picker_search_input);
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("this line is not committed yet")
+        );
+    }
+
+    #[test]
+    fn a_history_answer_to_an_older_request_is_dropped() {
+        let mut app = two_branch_app();
+        let older = app.blame.next_history_seq();
+        history_panel(&mut app);
+        app.on_line_history(older, None);
+        let Some(Picker::History(panel)) = &app.picker else {
+            panic!("the panel closed");
+        };
+        assert!(panel.loading);
+    }
+
+    #[test]
+    fn a_history_step_is_not_reviewed_inside_a_pull_request() {
+        let mut app = two_branch_app();
+        // The pull request finished loading under the open panel.
+        let data = PrData {
+            detail: PrDetail {
+                number: 12,
+                title: String::new(),
+                body: String::new(),
+                author: String::new(),
+                source_branch: "fix".to_string(),
+                target_branch: "main".to_string(),
+                head_sha: "head".to_string(),
+                base_sha: "base".to_string(),
+                start_sha: None,
+                node_id: String::new(),
+                url: String::new(),
+            },
+            files: Vec::new(),
+            threads: Vec::new(),
+            conversation: Vec::new(),
+            viewed: None,
+        };
+        app.pr = Some(PrSession {
+            data: Arc::new(data),
+            collapsed: HashSet::new(),
+        });
+        let step = LineCommit {
+            commit: crate::vcs::model::BlameCommit {
+                id: RevisionId("abc".to_string()),
+                short_id: "abc".to_string(),
+                author: "Ada".to_string(),
+                time: 0,
+                summary: "fix".to_string(),
+            },
+            message: "fix".to_string(),
+            path: PathBuf::from("src/lib.rs"),
+            lineno: 1,
+        };
+        app.review_line_commit(step).unwrap();
+        assert_eq!(app.cmp.scope, Scope::default());
+        assert!(app.pr.is_some());
     }
 
     fn parts(command: &std::process::Command) -> (String, Vec<String>) {

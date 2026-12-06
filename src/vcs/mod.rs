@@ -1,6 +1,7 @@
 //! The VCS abstraction: providers implement [`Vcs`], the rest of the app
 //! consumes [`model`] types and never sees a concrete VCS.
 
+pub mod blame;
 pub mod generated;
 pub mod gitoxide;
 pub mod model;
@@ -9,8 +10,8 @@ pub mod unidiff;
 use std::path::{Path, PathBuf};
 
 use model::{
-    BranchInfo, ChangedFile, CommitDetail, CommitInfo, Comparison, FileDiff, RevisionId, Scope,
-    WorktreeInfo, WorktreeStats,
+    Blame, BranchInfo, ChangedFile, CommitDetail, CommitInfo, Comparison, DiffLine, FileDiff,
+    LineCommit, RevisionId, Scope, WorktreeInfo, WorktreeStats,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -76,6 +77,29 @@ pub trait Vcs {
     /// ancestor). Best-effort: `None` when it didn't exist there or can't
     /// be read — callers degrade gracefully.
     fn file_at_ancestor(&self, cmp: &Comparison, file: &ChangedFile) -> Option<String>;
+
+    /// Who last changed each line of the file, on both sides of its
+    /// diff. The new side is blamed as committed: where it is the
+    /// working tree, a line the uncommitted diff does not leave
+    /// unchanged is [`model::Origin::NotCommitted`]. Best-effort: a side
+    /// the provider cannot blame is empty.
+    fn blame(&self, _cmp: &Comparison, _file: &ChangedFile) -> Blame {
+        Blame::default()
+    }
+
+    /// The commits that changed the line of diff row `line`, newest
+    /// first, each with the path and line number the line has in it.
+    /// The walk starts on the side [`blame::source`] names. Capped at
+    /// [`blame::HISTORY_CAP`]; empty when the provider cannot tell, and
+    /// `None` when the line is in no commit yet.
+    fn line_history(
+        &self,
+        _cmp: &Comparison,
+        _file: &ChangedFile,
+        _line: &DiffLine,
+    ) -> Option<Vec<LineCommit>> {
+        Some(Vec::new())
+    }
 
     /// Whether the commit is in the local object store. Providers that
     /// can't tell answer yes, so nothing is offered to fetch it.

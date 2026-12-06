@@ -4,8 +4,12 @@
 use std::path::Path;
 use std::process::Command;
 
-use drift::vcs::model::{FileDiff, FileStatus, LineKind, Scope};
-use drift::vcs::{VcsError, detect};
+use drift::vcs::model::{
+    ChangedFile, Comparison, DiffLine, FileDiff, FileStatus, LineKind, Origin, RevisionId, Scope,
+};
+use drift::vcs::{Vcs, VcsError, detect};
+
+use LineKind::{Added, Context, Removed};
 
 fn git(dir: &Path, args: &[&str]) {
     let status = Command::new("git")
@@ -765,4 +769,524 @@ fn branch_tips_are_listed_newest_first() {
     // A tip resolves to the same commit the comparison reviews.
     let cmp = vcs.comparison_at(Some("master"), "feature").unwrap();
     assert_eq!(cmp.work, Some(branches[0].tip.clone()));
+}
+
+/// Commit everything with a fixed author and committer date — blame
+/// reports author times, and tests need known ones.
+fn commit_at(dir: &Path, date: &str, message: &str) {
+    git(dir, &["add", "-A"]);
+    let status = Command::new("git")
+        .args(["commit", "-qm", message])
+        .env("GIT_AUTHOR_DATE", date)
+        .env("GIT_COMMITTER_DATE", date)
+        .current_dir(dir)
+        .output()
+        .expect("failed to run git");
+    assert!(status.status.success(), "git commit {message:?} failed");
+}
+
+const POEM: &str = "alpha\nbeta\ngamma\ndelta\nepsilon\nzeta\n";
+
+/// `master` writes a file over three commits — the last one renames
+/// it — and `feature` edits it once more:
+///
+/// - "one" adds `poem.txt`;
+/// - "two" puts `intro` on top and rewrites `beta`;
+/// - "three" renames it to `verse.txt` and rewrites that line again;
+/// - "four", on `feature`, rewrites the line a third time and appends.
+fn history_fixture() -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    git(dir, &["init", "-q", "-b", "master"]);
+    git(dir, &["config", "user.email", "t@t.co"]);
+    git(dir, &["config", "user.name", "T"]);
+    git(dir, &["config", "commit.gpgsign", "false"]);
+
+    write(dir, "poem.txt", POEM);
+    commit_at(dir, "2030-01-01T00:00:00+00:00", "one\n\nThe first draft.");
+    write(
+        dir,
+        "poem.txt",
+        &format!("intro\n{}", POEM.replace("beta", "BETA")),
+    );
+    commit_at(dir, "2030-01-02T00:00:00+00:00", "two");
+    git(dir, &["mv", "poem.txt", "verse.txt"]);
+    write(
+        dir,
+        "verse.txt",
+        &format!("intro\n{}", POEM.replace("beta", "BETA!")),
+    );
+    commit_at(dir, "2030-01-03T00:00:00+00:00", "three");
+
+    git(dir, &["checkout", "-qb", "feature"]);
+    write(
+        dir,
+        "verse.txt",
+        &format!("intro\n{}omega\n", POEM.replace("beta", "BETA!!")),
+    );
+    commit_at(dir, "2030-01-04T00:00:00+00:00", "four");
+    tmp
+}
+
+fn changed(vcs: &dyn Vcs, cmp: &Comparison, name: &str) -> ChangedFile {
+    vcs.changed_files(cmp)
+        .unwrap()
+        .into_iter()
+        .find(|f| f.path == Path::new(name))
+        .unwrap_or_else(|| panic!("{name} is not in the change list"))
+}
+
+/// The row of `file`'s diff that shows `content` as `kind`.
+fn diff_row(
+    vcs: &dyn Vcs,
+    cmp: &Comparison,
+    file: &ChangedFile,
+    kind: LineKind,
+    content: &str,
+) -> DiffLine {
+    let FileDiff::Text { hunks } = vcs.file_diff(cmp, file).unwrap() else {
+        panic!("expected text diff");
+    };
+    hunks
+        .into_iter()
+        .flat_map(|hunk| hunk.lines)
+        .find(|line| line.kind == kind && line.content == content)
+        .unwrap_or_else(|| panic!("no {kind:?} row {content:?}"))
+}
+
+/// What the header would say on that row: the subject of the commit
+/// blame names, or that there is none.
+fn blamed(
+    vcs: &dyn Vcs,
+    cmp: &Comparison,
+    file: &ChangedFile,
+    kind: LineKind,
+    content: &str,
+) -> String {
+    let row = diff_row(vcs, cmp, file, kind, content);
+    let blame = vcs.blame(cmp, file);
+    let source = drift::vcs::blame::source(cmp, file, &row);
+    match drift::vcs::blame::origin(&blame, source) {
+        Origin::Commit(index) => blame.commits[index as usize].summary.clone(),
+        Origin::NotCommitted => "not committed".to_string(),
+        Origin::Unknown => "unknown".to_string(),
+    }
+}
+
+/// `history_fixture` with uncommitted work on `verse.txt`: a line on
+/// top, `gamma` rewritten, a line at the end.
+fn edited_fixture() -> tempfile::TempDir {
+    let tmp = history_fixture();
+    let verse = format!("intro\n{}omega\n", POEM.replace("beta", "BETA!!"));
+    let edited = format!("preface\n{}coda\n", verse.replace("gamma", "GAMMA"));
+    write(tmp.path(), "verse.txt", &edited);
+    tmp
+}
+
+/// `history_fixture` with a fifth commit that renames `verse.txt` to
+/// `stanza.txt` and rewrites `delta`, and an uncommitted line on top.
+fn renamed_fixture() -> tempfile::TempDir {
+    let tmp = history_fixture();
+    let dir = tmp.path();
+    git(dir, &["mv", "verse.txt", "stanza.txt"]);
+    let verse = format!("intro\n{}omega\n", POEM.replace("beta", "BETA!!"));
+    write(dir, "stanza.txt", &verse.replace("delta", "DELTA"));
+    commit_at(dir, "2030-01-05T00:00:00+00:00", "five");
+    let edited = format!("preface\n{}", verse.replace("delta", "DELTA"));
+    write(dir, "stanza.txt", &edited);
+    tmp
+}
+
+/// A branch that edits one plain file and three that git does not
+/// diff as text: by `-diff`, by the `binary` macro, by content.
+fn undiffed_fixture() -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    git(dir, &["init", "-q", "-b", "master"]);
+    git(dir, &["config", "user.email", "t@t.co"]);
+    git(dir, &["config", "user.name", "T"]);
+    git(dir, &["config", "commit.gpgsign", "false"]);
+    write(dir, ".gitattributes", "*.lock -diff\n*.dat binary\n");
+    for name in ["deps.lock", "table.dat", "plain.txt"] {
+        write(dir, name, "a\nb\nc\n");
+    }
+    write(dir, "image.bin", "a\0b\n");
+    commit_at(dir, "2030-01-01T00:00:00+00:00", "one");
+    git(dir, &["checkout", "-qb", "feature"]);
+    for name in ["deps.lock", "table.dat", "plain.txt"] {
+        write(dir, name, "a\nB\nc\nd\n");
+    }
+    write(dir, "image.bin", "a\0B\n");
+    commit_at(dir, "2030-01-02T00:00:00+00:00", "two");
+    tmp
+}
+
+#[test]
+fn blame_names_the_commit_behind_each_row() {
+    let tmp = history_fixture();
+    let vcs = detect(tmp.path()).unwrap();
+    let mut cmp = vcs.comparison(Some("master")).unwrap();
+
+    // What a line's commit is does not depend on what the diff is
+    // anchored to: all changes and committed work agree.
+    for scope in [Scope::All, Scope::Committed] {
+        cmp.scope = scope;
+        let verse = changed(vcs.as_ref(), &cmp, "verse.txt");
+        let at = |kind, content| blamed(vcs.as_ref(), &cmp, &verse, kind, content);
+        // Unchanged rows: lines written before the rename keep their
+        // commit.
+        assert_eq!(at(Context, "intro"), "two");
+        assert_eq!(at(Context, "alpha"), "one");
+        // A removed row exists at the base only, and names its commit
+        // there.
+        assert_eq!(at(Removed, "BETA!"), "three");
+        // An added row names the branch commit that wrote it.
+        assert_eq!(at(Added, "BETA!!"), "four");
+        assert_eq!(at(Added, "omega"), "four");
+    }
+
+    cmp.scope = Scope::All;
+    let verse = changed(vcs.as_ref(), &cmp, "verse.txt");
+    let blame = vcs.blame(&cmp, &verse);
+    assert_eq!((blame.old.len(), blame.new.len()), (7, 8));
+    let three = blame
+        .commits
+        .iter()
+        .find(|commit| commit.summary == "three")
+        .unwrap();
+    assert_eq!(three.author, "T");
+    assert_eq!(three.time, 1_893_628_800); // 2030-01-03T00:00:00Z
+    assert_eq!(three.id.0, rev_parse(tmp.path(), "master"));
+    assert!(three.id.0.starts_with(&three.short_id));
+}
+
+#[test]
+fn blame_tells_committed_lines_from_the_working_trees() {
+    let tmp = edited_fixture();
+    let vcs = detect(tmp.path()).unwrap();
+    let mut cmp = vcs.comparison(Some("master")).unwrap();
+    let verse = changed(vcs.as_ref(), &cmp, "verse.txt");
+    let at = |kind, content| blamed(vcs.as_ref(), &cmp, &verse, kind, content);
+
+    // All changes: the new side is the working tree.
+    assert_eq!(at(Added, "preface"), "not committed");
+    assert_eq!(at(Added, "GAMMA"), "not committed");
+    assert_eq!(at(Added, "coda"), "not committed");
+    // The line above pushed these down one; they are still "four"'s.
+    assert_eq!(at(Added, "BETA!!"), "four");
+    assert_eq!(at(Added, "omega"), "four");
+    assert_eq!(at(Removed, "BETA!"), "three");
+    assert_eq!(at(Removed, "gamma"), "one");
+    assert_eq!(at(Context, "delta"), "one");
+
+    // Uncommitted work is measured against HEAD, where "four" stands;
+    // every line it adds is in no commit.
+    cmp.scope = Scope::Uncommitted;
+    let verse = changed(vcs.as_ref(), &cmp, "verse.txt");
+    let at = |kind, content| blamed(vcs.as_ref(), &cmp, &verse, kind, content);
+    assert_eq!(at(Added, "preface"), "not committed");
+    assert_eq!(at(Added, "GAMMA"), "not committed");
+    assert_eq!(at(Context, "BETA!!"), "four");
+    assert_eq!(at(Removed, "gamma"), "one");
+    assert!(vcs.blame(&cmp, &verse).new.is_empty());
+
+    // Committed work ends at HEAD: the working tree is not in it.
+    cmp.scope = Scope::Committed;
+    let verse = changed(vcs.as_ref(), &cmp, "verse.txt");
+    let at = |kind, content| blamed(vcs.as_ref(), &cmp, &verse, kind, content);
+    assert_eq!(at(Added, "omega"), "four");
+    assert_eq!(at(Context, "gamma"), "one");
+
+    // A commit is measured against its first parent, and its added
+    // rows name the commit itself.
+    cmp.scope = Scope::Commit(RevisionId(rev_parse(tmp.path(), "HEAD")));
+    let verse = changed(vcs.as_ref(), &cmp, "verse.txt");
+    let at = |kind, content| blamed(vcs.as_ref(), &cmp, &verse, kind, content);
+    assert_eq!(at(Removed, "BETA!"), "three");
+    assert_eq!(at(Added, "BETA!!"), "four");
+}
+
+#[test]
+fn a_file_added_on_the_branch_names_its_commit_on_every_line() {
+    let tmp = history_fixture();
+    let dir = tmp.path();
+    write(dir, "added.txt", "new\nfile\n");
+    commit_at(dir, "2030-01-05T00:00:00+00:00", "five");
+    write(dir, "added.txt", "new\nfile\nmore\n");
+    write(dir, "staged.txt", "new\n");
+    git(dir, &["add", "staged.txt"]);
+    write(dir, "untracked.txt", "new\n");
+    let vcs = detect(dir).unwrap();
+    let cmp = vcs.comparison(Some("master")).unwrap();
+
+    // "Added" is relative to the base; the file's lines are committed.
+    let added = changed(vcs.as_ref(), &cmp, "added.txt");
+    assert_eq!(added.status, FileStatus::Added);
+    let at = |content| blamed(vcs.as_ref(), &cmp, &added, Added, content);
+    assert_eq!(at("new"), "five");
+    assert_eq!(at("file"), "five");
+    assert_eq!(at("more"), "not committed");
+    assert!(vcs.blame(&cmp, &added).old.is_empty());
+
+    // A file the tip does not have is in no commit, staged or not.
+    let staged = changed(vcs.as_ref(), &cmp, "staged.txt");
+    assert_eq!(
+        blamed(vcs.as_ref(), &cmp, &staged, Added, "new"),
+        "not committed"
+    );
+    let untracked = changed(vcs.as_ref(), &cmp, "untracked.txt");
+    assert_eq!(untracked.status, FileStatus::Untracked);
+    assert_eq!(
+        blamed(vcs.as_ref(), &cmp, &untracked, Added, "new"),
+        "not committed"
+    );
+    // The rule alone says so: nothing is read for an untracked file.
+    let blame = vcs.blame(&cmp, &untracked);
+    assert!(blame.old.is_empty() && blame.new.is_empty());
+}
+
+#[test]
+fn blame_reads_a_file_renamed_on_the_branch_at_its_new_path() {
+    let tmp = renamed_fixture();
+    let vcs = detect(tmp.path()).unwrap();
+    let cmp = vcs.comparison(Some("master")).unwrap();
+
+    // The old path is the base's; the tip has the file at the new one.
+    let stanza = changed(vcs.as_ref(), &cmp, "stanza.txt");
+    assert_eq!(stanza.old_path.as_deref(), Some(Path::new("verse.txt")));
+    let at = |kind, content| blamed(vcs.as_ref(), &cmp, &stanza, kind, content);
+    assert_eq!(at(Added, "DELTA"), "five");
+    assert_eq!(at(Added, "BETA!!"), "four");
+    assert_eq!(at(Added, "preface"), "not committed");
+    assert_eq!(at(Removed, "delta"), "one");
+    assert_eq!(at(Context, "intro"), "two");
+}
+
+#[test]
+fn blame_says_nothing_about_files_git_does_not_diff_as_text() {
+    let tmp = undiffed_fixture();
+    let vcs = detect(tmp.path()).unwrap();
+    let cmp = vcs.comparison(Some("master")).unwrap();
+
+    let plain = changed(vcs.as_ref(), &cmp, "plain.txt");
+    assert_eq!(blamed(vcs.as_ref(), &cmp, &plain, Added, "B"), "two");
+    // gix diffs neither as text and would lose track of their lines:
+    // no answer beats a wrong one.
+    for name in ["deps.lock", "table.dat"] {
+        let file = changed(vcs.as_ref(), &cmp, name);
+        let at = |kind, content| blamed(vcs.as_ref(), &cmp, &file, kind, content);
+        assert_eq!(at(Added, "B"), "unknown", "{name}");
+        assert_eq!(at(Context, "a"), "unknown", "{name}");
+    }
+    let image = changed(vcs.as_ref(), &cmp, "image.bin");
+    let blame = vcs.blame(&cmp, &image);
+    assert!(blame.old.is_empty() && blame.new.is_empty());
+}
+
+/// The subjects of the commits behind that row, newest first; `None`
+/// when the line is in no commit.
+fn history(
+    vcs: &dyn Vcs,
+    cmp: &Comparison,
+    file: &ChangedFile,
+    kind: LineKind,
+    content: &str,
+) -> Option<Vec<String>> {
+    let row = diff_row(vcs, cmp, file, kind, content);
+    let steps = vcs.line_history(cmp, file, &row)?;
+    Some(steps.into_iter().map(|step| step.commit.summary).collect())
+}
+
+fn subjects(names: &[&str]) -> Option<Vec<String>> {
+    Some(names.iter().map(|name| name.to_string()).collect())
+}
+
+#[test]
+fn line_history_walks_a_line_back_through_edits_and_a_rename() {
+    let tmp = history_fixture();
+    let vcs = detect(tmp.path()).unwrap();
+    let cmp = vcs.comparison(Some("master")).unwrap();
+    let verse = changed(vcs.as_ref(), &cmp, "verse.txt");
+
+    // A removed row is followed from the base.
+    let row = diff_row(vcs.as_ref(), &cmp, &verse, Removed, "BETA!");
+    let steps = vcs.line_history(&cmp, &verse, &row).unwrap();
+    let places: Vec<_> = steps
+        .iter()
+        .map(|step| {
+            (
+                step.commit.summary.as_str(),
+                step.path.to_str().unwrap(),
+                step.lineno,
+            )
+        })
+        .collect();
+    assert_eq!(
+        places,
+        vec![
+            ("three", "verse.txt", 3),
+            ("two", "poem.txt", 3),
+            ("one", "poem.txt", 2),
+        ]
+    );
+    assert_eq!(steps[2].message, "one\n\nThe first draft.");
+
+    // A line added where nothing was removed starts with its commit.
+    let intro = history(vcs.as_ref(), &cmp, &verse, Context, "intro");
+    assert_eq!(intro, subjects(&["two"]));
+    // A line past the end of the file has no history.
+    let past = DiffLine {
+        old_lineno: Some(99),
+        ..row
+    };
+    assert_eq!(vcs.line_history(&cmp, &verse, &past), Some(Vec::new()));
+}
+
+#[test]
+fn line_history_starts_on_the_side_the_row_is_blamed_on() {
+    let tmp = edited_fixture();
+    write(tmp.path(), "untracked.txt", "new\n");
+    let vcs = detect(tmp.path()).unwrap();
+    let mut cmp = vcs.comparison(Some("master")).unwrap();
+    let verse = changed(vcs.as_ref(), &cmp, "verse.txt");
+
+    // A committed added row is followed from the tip — at the line it
+    // has there, one above where the working tree shows it.
+    let row = diff_row(vcs.as_ref(), &cmp, &verse, Added, "BETA!!");
+    let steps = vcs.line_history(&cmp, &verse, &row).unwrap();
+    assert_eq!((row.new_lineno, steps[0].lineno), (Some(4), 3));
+    let at = |kind, content| history(vcs.as_ref(), &cmp, &verse, kind, content);
+    assert_eq!(
+        at(Added, "BETA!!"),
+        subjects(&["four", "three", "two", "one"])
+    );
+    assert_eq!(at(Added, "omega"), subjects(&["four"]));
+    // A line of the working tree alone has no history to list.
+    assert_eq!(at(Added, "GAMMA"), None);
+    assert_eq!(at(Added, "preface"), None);
+    let untracked = changed(vcs.as_ref(), &cmp, "untracked.txt");
+    assert_eq!(history(vcs.as_ref(), &cmp, &untracked, Added, "new"), None);
+
+    cmp.scope = Scope::Uncommitted;
+    let verse = changed(vcs.as_ref(), &cmp, "verse.txt");
+    let at = |kind, content| history(vcs.as_ref(), &cmp, &verse, kind, content);
+    assert_eq!(at(Added, "GAMMA"), None);
+    assert_eq!(at(Removed, "gamma"), subjects(&["one"]));
+
+    cmp.scope = Scope::Committed;
+    let verse = changed(vcs.as_ref(), &cmp, "verse.txt");
+    let at = |kind, content| history(vcs.as_ref(), &cmp, &verse, kind, content);
+    assert_eq!(at(Added, "omega"), subjects(&["four"]));
+}
+
+#[test]
+fn line_history_follows_a_file_renamed_on_the_branch() {
+    let tmp = renamed_fixture();
+    let vcs = detect(tmp.path()).unwrap();
+    let cmp = vcs.comparison(Some("master")).unwrap();
+    let stanza = changed(vcs.as_ref(), &cmp, "stanza.txt");
+    let at = |kind, content| history(vcs.as_ref(), &cmp, &stanza, kind, content);
+    // From the tip, where the file has its new name...
+    assert_eq!(at(Added, "DELTA"), subjects(&["five", "one"]));
+    // ...and from the base, where it has the old one.
+    assert_eq!(at(Removed, "delta"), subjects(&["one"]));
+}
+
+#[test]
+fn line_history_is_empty_for_files_git_does_not_diff_as_text() {
+    let tmp = undiffed_fixture();
+    let vcs = detect(tmp.path()).unwrap();
+    let cmp = vcs.comparison(Some("master")).unwrap();
+    for name in ["deps.lock", "table.dat"] {
+        let file = changed(vcs.as_ref(), &cmp, name);
+        let at = |kind, content| history(vcs.as_ref(), &cmp, &file, kind, content);
+        assert_eq!(at(Removed, "b"), subjects(&[]), "{name}");
+        assert_eq!(at(Added, "B"), subjects(&[]), "{name}");
+    }
+}
+
+#[test]
+fn line_history_stops_at_the_cap() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    git(dir, &["init", "-q", "-b", "master"]);
+    git(dir, &["config", "user.email", "t@t.co"]);
+    git(dir, &["config", "user.name", "T"]);
+    git(dir, &["config", "commit.gpgsign", "false"]);
+    for round in 0..25 {
+        write(dir, "counter.txt", &format!("top\nround {round}\nbottom\n"));
+        commit_at(dir, "2030-01-01T00:00:00+00:00", &format!("round {round}"));
+    }
+    git(dir, &["checkout", "-qb", "feature"]);
+    write(dir, "counter.txt", "top\nround 25\nbottom\n");
+
+    let vcs = detect(dir).unwrap();
+    let cmp = vcs.comparison(Some("master")).unwrap();
+    let counter = changed(vcs.as_ref(), &cmp, "counter.txt");
+    let row = diff_row(vcs.as_ref(), &cmp, &counter, Removed, "round 24");
+    let steps = vcs.line_history(&cmp, &counter, &row).unwrap();
+    assert_eq!(steps.len(), drift::vcs::blame::HISTORY_CAP);
+    assert_eq!(steps[0].commit.summary, "round 24");
+    assert_eq!(steps[19].commit.summary, "round 5");
+}
+
+#[test]
+fn a_history_step_opens_as_a_single_commit_review() {
+    let tmp = history_fixture();
+    let vcs = detect(tmp.path()).unwrap();
+    let mut cmp = vcs.comparison(Some("master")).unwrap();
+    let verse = changed(vcs.as_ref(), &cmp, "verse.txt");
+    // "two" is older than the comparison's ancestor ("three").
+    let row = diff_row(vcs.as_ref(), &cmp, &verse, Removed, "BETA!");
+    let step = vcs.line_history(&cmp, &verse, &row).unwrap().remove(1);
+    assert!(
+        vcs.commits(&cmp)
+            .unwrap()
+            .iter()
+            .all(|c| c.id != step.commit.id)
+    );
+
+    cmp.scope = Scope::Commit(step.commit.id.clone());
+    let file = changed(vcs.as_ref(), &cmp, step.path.to_str().unwrap());
+    let FileDiff::Text { hunks } = vcs.file_diff(&cmp, &file).unwrap() else {
+        panic!("expected text diff");
+    };
+    let row = hunks
+        .iter()
+        .flat_map(|hunk| &hunk.lines)
+        .find(|line| line.new_lineno == Some(step.lineno))
+        .unwrap();
+    assert_eq!(row.kind, LineKind::Added);
+    assert_eq!(row.content, "BETA");
+}
+
+#[test]
+fn blame_takes_the_diff_attribute_from_the_index_as_gix_does() {
+    let tmp = undiffed_fixture();
+    // The working copy drops the attributes, unstaged: gix's blame
+    // reads them from the index, where `-diff` still stands.
+    write(tmp.path(), ".gitattributes", "");
+    let vcs = detect(tmp.path()).unwrap();
+    let cmp = vcs.comparison(Some("master")).unwrap();
+    let file = changed(vcs.as_ref(), &cmp, "deps.lock");
+    let at = |kind, content| blamed(vcs.as_ref(), &cmp, &file, kind, content);
+    assert_eq!(at(Added, "B"), "unknown");
+    assert_eq!(at(Context, "a"), "unknown");
+}
+
+#[test]
+fn blame_says_nothing_about_a_file_a_diff_driver_calls_binary() {
+    let tmp = undiffed_fixture();
+    let dir = tmp.path();
+    // A driver the attributes name and the config marks binary, with
+    // no textconv: gix diffs its blobs as empty, as it does for `-diff`.
+    git(dir, &["config", "diff.lockfile.binary", "true"]);
+    write(dir, ".gitattributes", "*.lock diff=lockfile\n");
+    git(dir, &["add", ".gitattributes"]);
+    let vcs = detect(dir).unwrap();
+    let cmp = vcs.comparison(Some("master")).unwrap();
+    let file = changed(vcs.as_ref(), &cmp, "deps.lock");
+    let at = |kind, content| blamed(vcs.as_ref(), &cmp, &file, kind, content);
+    assert_eq!(at(Added, "B"), "unknown");
+    assert_eq!(at(Context, "a"), "unknown");
 }

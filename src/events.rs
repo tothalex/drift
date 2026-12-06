@@ -15,7 +15,7 @@ use notify::{RecursiveMode, Watcher};
 use crate::app::review::Stamp;
 use crate::forge::model::{Comment, CommentThread, PrData, PullRequest};
 use crate::processor::view::FileView;
-use crate::vcs::model::{ChangedFile, Comparison};
+use crate::vcs::model::{Blame, ChangedFile, Comparison, LineCommit, RevisionId};
 
 /// A finished status scan: the comparison (re-resolved when git
 /// metadata moved), its change list, and the review checks whose file
@@ -24,6 +24,9 @@ pub struct Scan {
     pub cmp: Comparison,
     pub files: Vec<ChangedFile>,
     pub stale: Vec<(PathBuf, Stamp)>,
+    /// The tip of the work side. A commit landing on a live review
+    /// moves it and nothing in `cmp`; blame is read at it.
+    pub tip: Option<RevisionId>,
 }
 
 pub enum AppEvent {
@@ -33,6 +36,19 @@ pub enum AppEvent {
         generation: u64,
         index: usize,
         view: FileView,
+    },
+    /// One file's blame finished, both sides (an empty side: nothing
+    /// could be read there); stale epochs are discarded.
+    BlameReady {
+        epoch: u64,
+        path: PathBuf,
+        blame: Blame,
+    },
+    /// One line's history finished walking (`None`: the line is in no
+    /// commit yet); stale sequences are discarded.
+    LineHistoryReady {
+        seq: u64,
+        steps: Option<Vec<LineCommit>>,
     },
     /// A debounced batch from the filesystem watcher: repo-relative paths
     /// that changed (already filtered against the VCS ignore rules), and

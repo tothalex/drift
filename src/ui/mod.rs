@@ -1,3 +1,4 @@
+mod blame;
 mod compose;
 mod diff_view;
 mod fetch_prompt;
