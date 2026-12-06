@@ -966,9 +966,7 @@ impl App {
             Action::ScopeWiden => self.adjust_scope(count)?,
             Action::ScopeNarrow => self.adjust_scope(-count)?,
             Action::Peek => self.open_peek(),
-            Action::Blame | Action::BlameHistory if self.pr.is_some() => {
-                self.notice = Some("blame reads local history — not a pull request's".to_string());
-            }
+            Action::Blame | Action::BlameHistory if self.pr.is_some() => self.notice_local_only(),
             Action::Blame => self.toggle_blame(),
             Action::BlameHistory => self.open_line_history(),
             Action::Search => {
@@ -1762,6 +1760,7 @@ impl App {
             }
             None => {
                 self.picker = None;
+                self.clear_picker_search();
                 self.notice_not_committed();
             }
         }
@@ -1771,9 +1770,19 @@ impl App {
         self.notice = Some(format!("this line is {}", blame::NOT_COMMITTED));
     }
 
+    fn notice_local_only(&mut self) {
+        self.notice = Some("blame reads local history — not a pull request's".to_string());
+    }
+
     /// Review the commit a history step names — the scope picker's
     /// single-commit review — opened on the step's file and line.
     fn review_line_commit(&mut self, step: LineCommit) -> Result<()> {
+        // A pull request that finished loading under the open panel
+        // owns the file list now; a local scope would replace it.
+        if self.pr.is_some() {
+            self.notice_local_only();
+            return Ok(());
+        }
         self.set_scope(Scope::Commit(step.commit.id.clone()))?;
         let row = self
             .files
@@ -3762,6 +3771,84 @@ mod tests {
         let root = app.canonical_root();
         app.switch_worktree(&root, None).unwrap();
         assert!(app.review.contains(Path::new("src/live.rs")));
+    }
+
+    fn history_panel(app: &mut App) -> u64 {
+        let seq = app.blame.next_history_seq();
+        let panel = HistoryPicker::loading("src/lib.rs:1".to_string(), seq);
+        app.picker = Some(Picker::History(panel));
+        seq
+    }
+
+    #[test]
+    fn a_line_in_no_commit_closes_the_history_panel_and_its_search() {
+        let mut app = two_branch_app();
+        let seq = history_panel(&mut app);
+        // `/` typed ahead of the walk's answer.
+        app.picker_search_input = true;
+        app.on_line_history(seq, None);
+        assert!(app.picker.is_none());
+        assert!(!app.picker_search_input);
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("this line is not committed yet")
+        );
+    }
+
+    #[test]
+    fn a_history_answer_to_an_older_request_is_dropped() {
+        let mut app = two_branch_app();
+        let older = app.blame.next_history_seq();
+        history_panel(&mut app);
+        app.on_line_history(older, None);
+        let Some(Picker::History(panel)) = &app.picker else {
+            panic!("the panel closed");
+        };
+        assert!(panel.loading);
+    }
+
+    #[test]
+    fn a_history_step_is_not_reviewed_inside_a_pull_request() {
+        let mut app = two_branch_app();
+        // The pull request finished loading under the open panel.
+        let data = PrData {
+            detail: PrDetail {
+                number: 12,
+                title: String::new(),
+                body: String::new(),
+                author: String::new(),
+                source_branch: "fix".to_string(),
+                target_branch: "main".to_string(),
+                head_sha: "head".to_string(),
+                base_sha: "base".to_string(),
+                start_sha: None,
+                node_id: String::new(),
+                url: String::new(),
+            },
+            files: Vec::new(),
+            threads: Vec::new(),
+            conversation: Vec::new(),
+            viewed: None,
+        };
+        app.pr = Some(PrSession {
+            data: Arc::new(data),
+            collapsed: HashSet::new(),
+        });
+        let step = LineCommit {
+            commit: crate::vcs::model::BlameCommit {
+                id: RevisionId("abc".to_string()),
+                short_id: "abc".to_string(),
+                author: "Ada".to_string(),
+                time: 0,
+                summary: "fix".to_string(),
+            },
+            message: "fix".to_string(),
+            path: PathBuf::from("src/lib.rs"),
+            lineno: 1,
+        };
+        app.review_line_commit(step).unwrap();
+        assert_eq!(app.cmp.scope, Scope::default());
+        assert!(app.pr.is_some());
     }
 
     fn parts(command: &std::process::Command) -> (String, Vec<String>) {
