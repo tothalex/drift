@@ -1082,3 +1082,150 @@ fn blame_says_nothing_about_files_git_does_not_diff_as_text() {
     let blame = vcs.blame(&cmp, &image);
     assert!(blame.old.is_empty() && blame.new.is_empty());
 }
+
+/// The subjects of the commits behind that row, newest first; `None`
+/// when the line is in no commit.
+fn history(
+    vcs: &dyn Vcs,
+    cmp: &Comparison,
+    file: &ChangedFile,
+    kind: LineKind,
+    content: &str,
+) -> Option<Vec<String>> {
+    let row = diff_row(vcs, cmp, file, kind, content);
+    let steps = vcs.line_history(cmp, file, &row)?;
+    Some(steps.into_iter().map(|step| step.commit.summary).collect())
+}
+
+fn subjects(names: &[&str]) -> Option<Vec<String>> {
+    Some(names.iter().map(|name| name.to_string()).collect())
+}
+
+#[test]
+fn line_history_walks_a_line_back_through_edits_and_a_rename() {
+    let tmp = history_fixture();
+    let vcs = detect(tmp.path()).unwrap();
+    let cmp = vcs.comparison(Some("master")).unwrap();
+    let verse = changed(vcs.as_ref(), &cmp, "verse.txt");
+
+    // A removed row is followed from the base.
+    let row = diff_row(vcs.as_ref(), &cmp, &verse, Removed, "BETA!");
+    let steps = vcs.line_history(&cmp, &verse, &row).unwrap();
+    let places: Vec<_> = steps
+        .iter()
+        .map(|step| {
+            (
+                step.commit.summary.as_str(),
+                step.path.to_str().unwrap(),
+                step.lineno,
+            )
+        })
+        .collect();
+    assert_eq!(
+        places,
+        vec![
+            ("three", "verse.txt", 3),
+            ("two", "poem.txt", 3),
+            ("one", "poem.txt", 2),
+        ]
+    );
+    assert_eq!(steps[2].message, "one\n\nThe first draft.");
+
+    // A line added where nothing was removed starts with its commit.
+    let intro = history(vcs.as_ref(), &cmp, &verse, Context, "intro");
+    assert_eq!(intro, subjects(&["two"]));
+    // A line past the end of the file has no history.
+    let past = DiffLine {
+        old_lineno: Some(99),
+        ..row
+    };
+    assert_eq!(vcs.line_history(&cmp, &verse, &past), Some(Vec::new()));
+}
+
+#[test]
+fn line_history_starts_on_the_side_the_row_is_blamed_on() {
+    let tmp = edited_fixture();
+    write(tmp.path(), "untracked.txt", "new\n");
+    let vcs = detect(tmp.path()).unwrap();
+    let mut cmp = vcs.comparison(Some("master")).unwrap();
+    let verse = changed(vcs.as_ref(), &cmp, "verse.txt");
+
+    // A committed added row is followed from the tip — at the line it
+    // has there, one above where the working tree shows it.
+    let row = diff_row(vcs.as_ref(), &cmp, &verse, Added, "BETA!!");
+    let steps = vcs.line_history(&cmp, &verse, &row).unwrap();
+    assert_eq!((row.new_lineno, steps[0].lineno), (Some(4), 3));
+    let at = |kind, content| history(vcs.as_ref(), &cmp, &verse, kind, content);
+    assert_eq!(
+        at(Added, "BETA!!"),
+        subjects(&["four", "three", "two", "one"])
+    );
+    assert_eq!(at(Added, "omega"), subjects(&["four"]));
+    // A line of the working tree alone has no history to list.
+    assert_eq!(at(Added, "GAMMA"), None);
+    assert_eq!(at(Added, "preface"), None);
+    let untracked = changed(vcs.as_ref(), &cmp, "untracked.txt");
+    assert_eq!(history(vcs.as_ref(), &cmp, &untracked, Added, "new"), None);
+
+    cmp.scope = Scope::Uncommitted;
+    let verse = changed(vcs.as_ref(), &cmp, "verse.txt");
+    let at = |kind, content| history(vcs.as_ref(), &cmp, &verse, kind, content);
+    assert_eq!(at(Added, "GAMMA"), None);
+    assert_eq!(at(Removed, "gamma"), subjects(&["one"]));
+
+    cmp.scope = Scope::Committed;
+    let verse = changed(vcs.as_ref(), &cmp, "verse.txt");
+    let at = |kind, content| history(vcs.as_ref(), &cmp, &verse, kind, content);
+    assert_eq!(at(Added, "omega"), subjects(&["four"]));
+}
+
+#[test]
+fn line_history_follows_a_file_renamed_on_the_branch() {
+    let tmp = renamed_fixture();
+    let vcs = detect(tmp.path()).unwrap();
+    let cmp = vcs.comparison(Some("master")).unwrap();
+    let stanza = changed(vcs.as_ref(), &cmp, "stanza.txt");
+    let at = |kind, content| history(vcs.as_ref(), &cmp, &stanza, kind, content);
+    // From the tip, where the file has its new name...
+    assert_eq!(at(Added, "DELTA"), subjects(&["five", "one"]));
+    // ...and from the base, where it has the old one.
+    assert_eq!(at(Removed, "delta"), subjects(&["one"]));
+}
+
+#[test]
+fn line_history_is_empty_for_files_git_does_not_diff_as_text() {
+    let tmp = undiffed_fixture();
+    let vcs = detect(tmp.path()).unwrap();
+    let cmp = vcs.comparison(Some("master")).unwrap();
+    for name in ["deps.lock", "table.dat"] {
+        let file = changed(vcs.as_ref(), &cmp, name);
+        let at = |kind, content| history(vcs.as_ref(), &cmp, &file, kind, content);
+        assert_eq!(at(Removed, "b"), subjects(&[]), "{name}");
+        assert_eq!(at(Added, "B"), subjects(&[]), "{name}");
+    }
+}
+
+#[test]
+fn line_history_stops_at_the_cap() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    git(dir, &["init", "-q", "-b", "master"]);
+    git(dir, &["config", "user.email", "t@t.co"]);
+    git(dir, &["config", "user.name", "T"]);
+    git(dir, &["config", "commit.gpgsign", "false"]);
+    for round in 0..25 {
+        write(dir, "counter.txt", &format!("top\nround {round}\nbottom\n"));
+        commit_at(dir, "2030-01-01T00:00:00+00:00", &format!("round {round}"));
+    }
+    git(dir, &["checkout", "-qb", "feature"]);
+    write(dir, "counter.txt", "top\nround 25\nbottom\n");
+
+    let vcs = detect(dir).unwrap();
+    let cmp = vcs.comparison(Some("master")).unwrap();
+    let counter = changed(vcs.as_ref(), &cmp, "counter.txt");
+    let row = diff_row(vcs.as_ref(), &cmp, &counter, Removed, "round 24");
+    let steps = vcs.line_history(&cmp, &counter, &row).unwrap();
+    assert_eq!(steps.len(), drift::vcs::blame::HISTORY_CAP);
+    assert_eq!(steps[0].commit.summary, "round 24");
+    assert_eq!(steps[19].commit.summary, "round 5");
+}

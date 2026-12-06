@@ -10,8 +10,8 @@ pub mod unidiff;
 use std::path::{Path, PathBuf};
 
 use model::{
-    Blame, BranchInfo, ChangedFile, CommitDetail, CommitInfo, Comparison, FileDiff, RevisionId,
-    Scope, WorktreeInfo, WorktreeStats,
+    Blame, BranchInfo, ChangedFile, CommitDetail, CommitInfo, Comparison, DiffLine, FileDiff,
+    LineCommit, RevisionId, Scope, WorktreeInfo, WorktreeStats,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -85,6 +85,20 @@ pub trait Vcs {
     /// the provider cannot blame is empty.
     fn blame(&self, _cmp: &Comparison, _file: &ChangedFile) -> Blame {
         Blame::default()
+    }
+
+    /// The commits that changed the line of diff row `line`, newest
+    /// first, each with the path and line number the line has in it.
+    /// The walk starts on the side [`blame::source`] names. Capped at
+    /// [`blame::HISTORY_CAP`]; empty when the provider cannot tell, and
+    /// `None` when the line is in no commit yet.
+    fn line_history(
+        &self,
+        _cmp: &Comparison,
+        _file: &ChangedFile,
+        _line: &DiffLine,
+    ) -> Option<Vec<LineCommit>> {
+        Some(Vec::new())
     }
 
     /// Whether the commit is in the local object store. Providers that

@@ -121,6 +121,19 @@ pub struct Blame {
     pub new: Vec<Origin>,
 }
 
+/// One step back in a line's history: a commit that changed the line,
+/// and where the line sits in that commit's version of the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineCommit {
+    pub commit: BlameCommit,
+    /// The whole message, subject first, surrounding blank lines trimmed.
+    pub message: String,
+    /// The file's path in that commit — renames move it.
+    pub path: PathBuf,
+    /// The line's number in that commit's version of the file.
+    pub lineno: u32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileStatus {
     Added,

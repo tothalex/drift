@@ -6,6 +6,9 @@ use crate::vcs::model::{
     Blame, ChangedFile, Comparison, DiffLine, FileDiff, FileStatus, Hunk, LineKind, Origin, Scope,
 };
 
+/// How many commits a line's history lists before it stops.
+pub const HISTORY_CAP: usize = 20;
+
 /// What the new side of a file's diff is to blame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NewSide {
@@ -98,6 +101,19 @@ fn place(diff: &FileDiff, new_lineno: u32) -> Option<Place<'_>> {
         .map(Place::Between)
 }
 
+/// The old-side line that new-side line `new_lineno` came from: the
+/// line itself where the diff leaves it unchanged, else the line it
+/// replaced. A changed line pairs by position with the removed run its
+/// added run replaced, clamped to that run — the pairing the diff view
+/// shows. `None` when the line has no predecessor: added where nothing
+/// was removed, or not a text diff.
+pub fn old_line(diff: &FileDiff, new_lineno: u32) -> Option<u32> {
+    match place(diff, new_lineno)? {
+        Place::Between(old) => Some(old),
+        Place::In(lines, at) => paired(lines, at),
+    }
+}
+
 /// The old-side line that new-side line `new_lineno` is, when the diff
 /// leaves it unchanged. A changed line has none: the line it replaced
 /// is another line.
@@ -158,6 +174,24 @@ fn net(hunk: &Hunk) -> i64 {
             LineKind::Context => 0,
         })
         .sum()
+}
+
+/// The old line for the hunk line at `at`.
+fn paired(lines: &[DiffLine], at: usize) -> Option<u32> {
+    if lines[at].kind == LineKind::Context {
+        return lines[at].old_lineno;
+    }
+    let is = |kind| move |line: &&DiffLine| line.kind == kind;
+    let above = &lines[..at];
+    let nth = above.iter().rev().take_while(is(LineKind::Added)).count();
+    let removed: Vec<&DiffLine> = above[..at - nth]
+        .iter()
+        .rev()
+        .take_while(is(LineKind::Removed))
+        .collect();
+    // `removed` runs bottom-up; the run's `nth` line counts from its top.
+    let index = removed.len().checked_sub(1)?.saturating_sub(nth);
+    removed[index].old_lineno
 }
 
 #[cfg(test)]
@@ -329,5 +363,48 @@ mod tests {
         // Past what blame read, or no line at all: nothing is known.
         assert_eq!(origin(&blame, Source::Old(3)), Origin::Unknown);
         assert_eq!(origin(&blame, Source::New(0)), Origin::Unknown);
+    }
+
+    #[test]
+    fn an_unchanged_line_shifts_by_the_changes_above_it() {
+        let diff = two_hunks();
+        assert_eq!(old_line(&diff, 1), Some(1)); // above every hunk
+        assert_eq!(old_line(&diff, 5), Some(4)); // context inside a hunk
+        assert_eq!(old_line(&diff, 8), Some(6)); // context of the last hunk
+        assert_eq!(old_line(&diff, 9), Some(7)); // below every hunk: +2 net
+    }
+
+    #[test]
+    fn a_changed_line_pairs_with_the_removed_run_clamped() {
+        let diff = two_hunks();
+        assert_eq!(old_line(&diff, 3), Some(3));
+        // Two lines replaced one: the second clamps to the run's last.
+        assert_eq!(old_line(&diff, 4), Some(3));
+    }
+
+    #[test]
+    fn a_longer_removed_run_pairs_line_for_line() {
+        let diff = diff(vec![vec![
+            removed(1),
+            removed(2),
+            removed(3),
+            added(1),
+            added(2),
+        ]]);
+        assert_eq!(old_line(&diff, 1), Some(1));
+        assert_eq!(old_line(&diff, 2), Some(2));
+        assert_eq!(old_line(&diff, 3), Some(4)); // below: one line fewer
+    }
+
+    #[test]
+    fn a_pure_addition_has_no_predecessor() {
+        assert_eq!(old_line(&two_hunks(), 7), None);
+    }
+
+    #[test]
+    fn no_text_diff_has_no_predecessor_and_no_hunks_is_identity() {
+        assert_eq!(old_line(&FileDiff::Binary, 1), None);
+        assert_eq!(old_line(&FileDiff::TooLarge, 1), None);
+        assert_eq!(old_line(&diff(Vec::new()), 12), Some(12));
     }
 }

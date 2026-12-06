@@ -15,10 +15,10 @@ use gix::status::index_worktree::Item;
 use gix::status::index_worktree::iter::Summary;
 use imara_diff::{Algorithm, Diff, InternedInput};
 
-use crate::vcs::blame::{self, NewSide};
+use crate::vcs::blame::{self, NewSide, Source};
 use crate::vcs::model::{
     Blame, BlameCommit, BranchInfo, ChangedFile, CommitDetail, CommitInfo, Comparison, DiffLine,
-    FileDiff, FileStatus, Hunk, LineKind, Origin, RevisionId, Scope, WorktreeInfo,
+    FileDiff, FileStatus, Hunk, LineCommit, LineKind, Origin, RevisionId, Scope, WorktreeInfo,
 };
 use crate::vcs::{Vcs, VcsError};
 
@@ -302,6 +302,80 @@ impl GixVcs {
         let new = String::from_utf8_lossy(&new);
         let diff = compute_file_diff(&String::from_utf8_lossy(&old), &new);
         Some((diff, new.lines().count()))
+    }
+
+    /// Where the history of diff row `line` starts: a revision, and the
+    /// line's path and number in it. `None` when the line is in no
+    /// commit yet, as far as can be read.
+    fn line_start(
+        &self,
+        cmp: &Comparison,
+        file: &ChangedFile,
+        line: &DiffLine,
+    ) -> Option<(RevisionId, PathBuf, u32)> {
+        match blame::source(cmp, file, line) {
+            Source::Old(lineno) => {
+                let path = file.old_path.as_ref().unwrap_or(&file.path);
+                Some((self.old_rev(cmp)?, path.clone(), lineno))
+            }
+            Source::New(lineno) => {
+                let rev = self.new_rev(cmp)?;
+                let lineno = match blame::new_side(cmp, file) {
+                    NewSide::Worktree => {
+                        let (diff, _) = self.uncommitted(&rev, &file.path)?;
+                        blame::unchanged_line(&diff, lineno)?
+                    }
+                    _ => lineno,
+                };
+                Some((rev, file.path.clone(), lineno))
+            }
+            Source::NotCommitted => None,
+        }
+    }
+
+    /// The commit that last changed `line` of `path` as of `rev`, and
+    /// where the line sits in that commit.
+    fn line_origin(&self, rev: &RevisionId, path: &Path, line: u32) -> Option<LineCommit> {
+        let outcome = self.blame_at(rev, path, Some(&[line]))?;
+        let entry = outcome.entries.first()?;
+        let commit = self
+            .find_commit(&RevisionId(entry.commit_id.to_string()))
+            .ok()?;
+        // Both starts are 0-based; a one-line range starts its entry on
+        // the asked line.
+        let offset = (line - 1).saturating_sub(entry.start_in_blamed_file);
+        Some(LineCommit {
+            commit: blame_commit(&commit)?,
+            message: commit.message_raw().ok()?.to_str_lossy().trim().to_string(),
+            path: match &entry.source_file_name {
+                Some(name) => PathBuf::from(name.to_str_lossy().into_owned()),
+                None => path.to_path_buf(),
+            },
+            lineno: entry.start_in_source_file + offset + 1,
+        })
+    }
+
+    /// Where `step`'s line was before its commit: the first parent, and
+    /// the line's path and number there. `None` when the line starts
+    /// with that commit.
+    fn line_before(&self, step: &LineCommit) -> Option<(RevisionId, PathBuf, u32)> {
+        let parent = self.first_parent(&step.commit.id)?;
+        let changed = self.commit_changed_files(&step.commit.id).ok()?;
+        let old_path = match changed.iter().find(|file| file.path == step.path) {
+            Some(file) if file.status == FileStatus::Added => return None,
+            Some(file) => file.old_path.clone().unwrap_or_else(|| step.path.clone()),
+            None => step.path.clone(),
+        };
+        let old = self.blob_at(&parent, &old_path)?;
+        let new = self.blob_at(&step.commit.id, &step.path)?;
+        if is_binary(Some(&old)) || is_binary(Some(&new)) {
+            return None;
+        }
+        let diff = compute_file_diff(
+            &String::from_utf8_lossy(&old),
+            &String::from_utf8_lossy(&new),
+        );
+        Some((parent, old_path, blame::old_line(&diff, step.lineno)?))
     }
 
     /// The file's content on the new side of the scoped comparison.
@@ -680,6 +754,28 @@ impl Vcs for GixVcs {
         }
         blame.new = self.new_origins(cmp, file, &diff, &mut blame.commits);
         blame
+    }
+
+    fn line_history(
+        &self,
+        cmp: &Comparison,
+        file: &ChangedFile,
+        line: &DiffLine,
+    ) -> Option<Vec<LineCommit>> {
+        let (mut rev, mut path, mut lineno) = self.line_start(cmp, file, line)?;
+        let mut history = Vec::new();
+        while history.len() < blame::HISTORY_CAP {
+            let Some(step) = self.line_origin(&rev, &path, lineno) else {
+                break;
+            };
+            let before = self.line_before(&step);
+            history.push(step);
+            let Some(before) = before else {
+                break;
+            };
+            (rev, path, lineno) = before;
+        }
+        Some(history)
     }
 
     fn has_commit(&self, rev: &RevisionId) -> bool {
