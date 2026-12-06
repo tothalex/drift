@@ -13,6 +13,7 @@
 
 mod cmux;
 mod herdr;
+mod rex;
 mod session;
 mod tmux;
 
@@ -75,6 +76,7 @@ pub enum Backend {
     Herdr,
     Tmux,
     Cmux,
+    Rex,
 }
 
 /// One registered backend: its config name, how to tell drift is
@@ -99,7 +101,9 @@ struct BackendDef {
 /// by whatever a pane starts: a multiplexer running inside cmux still
 /// sees `CMUX_SURFACE_ID`, so cmux ranks below both, or drift would aim
 /// at the cmux surface holding the whole session instead of the pane
-/// beside it. Between the two multiplexers herdr wins: its native agent
+/// beside it. Rex is a terminal like cmux — a multiplexer started in
+/// one of its panes still sees `REX_BLOCK` — so it ranks below both
+/// too. Between the two multiplexers herdr wins: its native agent
 /// tracking is the richer bridge wherever both would match.
 const BACKENDS: &[BackendDef] = &[
     BackendDef {
@@ -122,6 +126,13 @@ const BACKENDS: &[BackendDef] = &[
         host_process: "cmux",
         inside_env: cmux::INSIDE_ENV,
         make: cmux::make,
+    },
+    BackendDef {
+        name: "rex",
+        backend: Backend::Rex,
+        host_process: "rex",
+        inside_env: rex::INSIDE_ENV,
+        make: rex::make,
     },
 ];
 
@@ -169,6 +180,13 @@ pub fn detect(config: &AgentConfig) -> Option<Box<dyn Bridge>> {
 /// bundled path inside a cmux surface, the bare name elsewhere.
 pub fn cmux_cli_path() -> String {
     cmux::cli_path()
+}
+
+/// The Rex CLI the Rex backend would run, for `drift doctor` — the one
+/// bundled with the server inside a Rex terminal, the bare name
+/// elsewhere.
+pub fn rex_cli_path() -> String {
+    rex::cli_path()
 }
 
 /// The session drift is a pane of, from the process that owns it.
@@ -400,10 +418,12 @@ mod tests {
         assert_eq!(Backend::parse(Some("herdr")).unwrap(), Backend::Herdr);
         assert_eq!(Backend::parse(Some("tmux")).unwrap(), Backend::Tmux);
         assert_eq!(Backend::parse(Some("cmux")).unwrap(), Backend::Cmux);
+        assert_eq!(Backend::parse(Some("rex")).unwrap(), Backend::Rex);
         let err = Backend::parse(Some("zellij")).unwrap_err().to_string();
         assert!(err.contains("\"herdr\""), "{err}");
         assert!(err.contains("\"tmux\""), "{err}");
         assert!(err.contains("\"cmux\""), "{err}");
+        assert!(err.contains("\"rex\""), "{err}");
         assert!(err.contains("'zellij'"), "{err}");
     }
 
@@ -459,6 +479,22 @@ mod tests {
         let tree = parse_ancestry(&nested);
         assert_eq!(
             backend_of(3001, &tree).map(|def| def.backend),
+            Some(Backend::Tmux)
+        );
+    }
+
+    #[test]
+    fn a_rex_pane_resolves_through_the_server_that_owns_it() {
+        let rex = format!("{PROCESSES}\n{REX_PROCESSES}");
+        let tree = parse_ancestry(&rex);
+        assert_eq!(
+            backend_of(6003, &tree).map(|def| def.backend),
+            Some(Backend::Rex)
+        );
+        // tmux started from that pane: the panes beside drift are tmux's.
+        let nested = format!("{rex}\n 7000  6002 tmux\n 7001  7000 -fish\n 7002  7001 drift");
+        assert_eq!(
+            backend_of(7002, &parse_ancestry(&nested)).map(|def| def.backend),
             Some(Backend::Tmux)
         );
     }

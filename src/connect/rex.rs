@@ -1,0 +1,562 @@
+//! The Rex backend (superlogical.com/rex): a terminal whose server
+//! keeps sessions of tabs of panes — "windows" of "blocks" to its CLI.
+//! `rex ls` and `rex window ls` give that nesting, and a block's
+//! `process` method says what runs in it. A block id only resolves
+//! together with its session (`-b` alone searches the default one), so
+//! a target id carries both.
+//!
+//! `process` reports the resolved executable: a versioned Claude Code
+//! install is named "2.1.337", where `argv0` still says the `claude` it
+//! was launched as. Names are read from `argv0` first for that reason.
+//!
+//! The prompt goes in with `rex send`, which types raw bytes: a newline
+//! stays a newline, and Claude Code keeps a multi-line prompt whole and
+//! unsubmitted (verified against 2.1.337). A paste event would arrive
+//! bracketed, and Claude Code collapses that to a "[Pasted text]"
+//! placeholder — nothing left to edit under `submit = false`. Enter is
+//! a separate key, exactly like the tmux bridge.
+//!
+//! Unlike tmux and cmux, Rex knows what an agent is doing: agents
+//! report their state to the terminal with OSC 7501, and the block's
+//! `program_status` method reads it back.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, anyhow};
+use serde::Deserialize;
+
+use super::{AGENT_NAMES, AgentTarget, Bridge, Place, run_cli, short_path};
+
+/// Rex sets this in every terminal — the "you are inside Rex" marker.
+pub(super) const INSIDE_ENV: &str = "REX_BLOCK";
+
+/// The block type that runs a process; a tunnel or a viewer has none.
+const TERMINAL: &str = "com.superlogical.terminal";
+
+pub(super) fn make() -> Box<dyn Bridge> {
+    Box::new(Rex {
+        cli: cli_path(),
+        own_block: std::env::var(INSIDE_ENV).ok(),
+    })
+}
+
+/// Every Rex terminal carries the directory of the CLI bundled with its
+/// server, which need not be on `PATH`; outside one, hope it is.
+pub(super) fn cli_path() -> String {
+    std::env::var("REX_BIN_DIR")
+        .ok()
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| Path::new(&dir).join("rex").display().to_string())
+        .unwrap_or_else(|| "rex".to_string())
+}
+
+struct Rex {
+    cli: String,
+    /// Drift's own pane (`$REX_BLOCK`), excluded from the target list.
+    own_block: Option<String>,
+}
+
+impl Bridge for Rex {
+    fn label(&self) -> &'static str {
+        "rex"
+    }
+
+    fn targets(&self) -> Result<Vec<AgentTarget>> {
+        let sessions = parse_sessions(&self.call(&["ls", "--json"])?)?;
+        let panes = panes_of(&sessions, |session| {
+            self.call(&["window", "ls", "-s", &session.session_id, "--json"])
+        })?;
+        let probes = self.probe_all(&panes);
+        Ok(resolve_targets(&panes, probes, self.own_block.as_deref()))
+    }
+
+    fn send(&self, target_id: &str, text: &str, submit: bool) -> Result<()> {
+        let (session, block) = split_id(target_id)?;
+        // `--` so a prompt starting with `-` is never read as a flag.
+        self.call(&["send", "-s", session, "-b", block, "--", text])?;
+        if submit {
+            self.call(&["send-key", "-s", session, "-b", block, "enter"])?;
+        }
+        Ok(())
+    }
+}
+
+impl Rex {
+    fn call(&self, args: &[&str]) -> Result<String> {
+        run_cli(&self.cli, &call_args(args))
+    }
+
+    /// One `rex` call per pane, side by side: each costs about 30 ms, and
+    /// a dozen panes in a row would stall the `s` key.
+    fn probe_all(&self, panes: &[Pane]) -> Vec<Option<Probe>> {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = panes
+                .iter()
+                .map(|pane| {
+                    (Some(pane.block.as_str()) != self.own_block.as_deref())
+                        .then(|| scope.spawn(|| self.probe(pane)))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.and_then(|handle| handle.join().ok().flatten()))
+                .collect()
+        })
+    }
+
+    /// The agent in a pane, if one runs there. Only an agent's status is
+    /// worth a second call, and a pane that closed meanwhile is no agent.
+    fn probe(&self, pane: &Pane) -> Option<Probe> {
+        let method = |name| {
+            self.call(&[
+                "block",
+                "call",
+                "-s",
+                &pane.session,
+                "-b",
+                &pane.block,
+                name,
+            ])
+        };
+        let (agent, cwd) = agent_in(&method("process").ok()?)?;
+        let status = method("program_status")
+            .map(|json| status_of(&json))
+            .unwrap_or_default();
+        Some(Probe { agent, cwd, status })
+    }
+}
+
+/// `backend = "rex"` works from outside Rex too, and there the CLI's
+/// default would start a server just because `s` was pressed.
+fn call_args<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    std::iter::once("--autostart=false")
+        .chain(args.iter().copied())
+        .collect()
+}
+
+/// `rex ls --json`.
+#[derive(Deserialize)]
+struct Sessions {
+    #[serde(default)]
+    sessions: Vec<Session>,
+}
+
+#[derive(Deserialize)]
+struct Session {
+    session_id: String,
+    #[serde(default)]
+    label: String,
+}
+
+/// `rex window ls -s SESSION --json`: windows hold layers hold blocks.
+#[derive(Deserialize)]
+struct Windows {
+    #[serde(default)]
+    windows: Vec<Window>,
+}
+
+#[derive(Deserialize)]
+struct Window {
+    window_id: String,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    layers: Vec<Layer>,
+}
+
+#[derive(Deserialize)]
+struct Layer {
+    #[serde(default)]
+    blocks: Vec<Block>,
+}
+
+#[derive(Deserialize)]
+struct Block {
+    block_id: String,
+    #[serde(default)]
+    creator_name: String,
+}
+
+/// One terminal pane, with the tab and session it sits in.
+struct Pane {
+    session: String,
+    session_label: String,
+    window: String,
+    window_label: String,
+    block: String,
+}
+
+/// What probing a pane found: the agent running in it.
+struct Probe {
+    agent: &'static str,
+    cwd: PathBuf,
+    status: String,
+}
+
+fn parse_sessions(json: &str) -> Result<Vec<Session>> {
+    let listing: Sessions =
+        serde_json::from_str(json.trim()).context("unexpected `rex ls` output")?;
+    Ok(listing.sessions)
+}
+
+fn parse_panes(session: &Session, json: &str) -> Result<Vec<Pane>> {
+    let listing: Windows =
+        serde_json::from_str(json.trim()).context("unexpected `rex window ls` output")?;
+    let mut panes = Vec::new();
+    for window in &listing.windows {
+        for block in window.layers.iter().flat_map(|layer| &layer.blocks) {
+            if block.creator_name != TERMINAL {
+                continue;
+            }
+            panes.push(Pane {
+                session: session.session_id.clone(),
+                session_label: session.label.clone(),
+                window: window.window_id.clone(),
+                window_label: window.label.clone(),
+                block: block.block_id.clone(),
+            });
+        }
+    }
+    Ok(panes)
+}
+
+/// Every session's panes. A session can close between `rex ls` and its
+/// own listing; the others still hold agents worth sending to.
+fn panes_of(
+    sessions: &[Session],
+    windows_of: impl Fn(&Session) -> Result<String>,
+) -> Result<Vec<Pane>> {
+    let mut panes = Vec::new();
+    for session in sessions {
+        let Ok(json) = windows_of(session) else {
+            continue;
+        };
+        panes.extend(parse_panes(session, &json)?);
+    }
+    Ok(panes)
+}
+
+/// A block's `process` reply: what holds the terminal, and the chain
+/// that started it.
+#[derive(Deserialize)]
+struct Processes {
+    #[serde(default)]
+    foreground: Option<Process>,
+    #[serde(default)]
+    ancestors: Vec<Process>,
+}
+
+#[derive(Deserialize)]
+struct Process {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    invoked_path: Option<String>,
+    #[serde(default)]
+    argv0: Option<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+/// The agent a pane runs and where it works. The foreground process
+/// first, then what started it: an agent that opened an editor has
+/// handed the terminal over but still owns the pane.
+fn agent_in(process_json: &str) -> Option<(&'static str, PathBuf)> {
+    let reply: Processes = serde_json::from_str(process_json.trim()).ok()?;
+    reply
+        .foreground
+        .iter()
+        .chain(&reply.ancestors)
+        .find_map(|process| {
+            let agent = [&process.argv0, &process.invoked_path, &process.name]
+                .into_iter()
+                .flatten()
+                .find_map(|command| agent_named(command))?;
+            Some((agent, PathBuf::from(process.cwd.as_deref().unwrap_or(""))))
+        })
+}
+
+/// The agent a command names, if any, by its basename.
+fn agent_named(command: &str) -> Option<&'static str> {
+    let name = command.rsplit('/').next().unwrap_or(command);
+    AGENT_NAMES.iter().copied().find(|&agent| agent == name)
+}
+
+/// A block's `program_status` reply. A record with an `id` is one of
+/// the agent's subagents; the one without is the agent itself.
+#[derive(Deserialize)]
+struct Status {
+    #[serde(default)]
+    records: Vec<Record>,
+}
+
+#[derive(Deserialize)]
+struct Record {
+    #[serde(default)]
+    id: Option<serde_json::Value>,
+    #[serde(default)]
+    state: Option<String>,
+}
+
+/// "idle" / "working" / …, or empty for an agent that reports nothing.
+fn status_of(status_json: &str) -> String {
+    serde_json::from_str::<Status>(status_json.trim())
+        .ok()
+        .and_then(|status| {
+            status
+                .records
+                .into_iter()
+                .find(|record| record.id.is_none())
+        })
+        .and_then(|record| record.state)
+        .unwrap_or_default()
+}
+
+/// `probes` is aligned with `panes`.
+fn resolve_targets(
+    panes: &[Pane],
+    probes: Vec<Option<Probe>>,
+    own_block: Option<&str>,
+) -> Vec<AgentTarget> {
+    // Drift's own pane tells which tab and session count as "close";
+    // outside Rex there is none and every target is elsewhere.
+    let own = own_block.and_then(|id| panes.iter().find(|pane| pane.block == id));
+
+    let mut targets: Vec<AgentTarget> = panes
+        .iter()
+        .zip(probes)
+        .filter(|(pane, _)| Some(pane.block.as_str()) != own_block)
+        .filter_map(|(pane, probe)| {
+            let probe = probe?;
+            let place = match own {
+                Some(own) if own.window == pane.window => Place::SameTab,
+                Some(own) if own.session == pane.session => Place::SameWorkspace,
+                _ => Place::Elsewhere,
+            };
+            let where_label = match place {
+                Place::SameTab => "this tab".to_string(),
+                _ => place_label(pane, &probe.cwd),
+            };
+            Some(AgentTarget {
+                name: probe.agent.to_string(),
+                id: format!("{}/{}", pane.session, pane.block),
+                status: probe.status,
+                cwd: probe.cwd,
+                // Rex tracks no agent session id, so a moved agent
+                // cannot be resolved — hence no board column for it.
+                session: None,
+                turns: Vec::new(),
+                place,
+                where_label,
+            })
+        })
+        .collect();
+    targets.sort_by_key(|target| target.place);
+    targets
+}
+
+/// Where a pane in another tab is. Rex names a new tab "Window 45c684e6",
+/// which tells nobody anything, so the directory the agent works in
+/// stands in for the tab's name.
+fn place_label(pane: &Pane, cwd: &Path) -> String {
+    let cwd = cwd.to_string_lossy();
+    match (
+        cwd.is_empty(),
+        pane.session_label.is_empty(),
+        pane.window_label.is_empty(),
+    ) {
+        (false, false, _) => format!("{}:{}", pane.session_label, short_path(&cwd)),
+        (false, true, _) => short_path(&cwd),
+        (true, false, false) => format!("{}:{}", pane.session_label, pane.window_label),
+        _ => pane.block.clone(),
+    }
+}
+
+/// A target id is `<session id>/<block id>`.
+fn split_id(target_id: &str) -> Result<(&str, &str)> {
+    target_id
+        .split_once('/')
+        .ok_or_else(|| anyhow!("rex target '{target_id}' names no session"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SESSIONS: &str = r#"{"sessions":[
+        {"session_id":"session:s1","label":"drift"},
+        {"session_id":"session:s2","label":"api"}
+    ]}"#;
+
+    /// Drift's session: drift beside a claude split in one tab; codex and
+    /// a tunnel block in a second.
+    const WINDOWS_S1: &str = r#"{"session_id":"session:s1","label":"drift","windows":[
+        {"window_id":"window:w1","label":"Window 1","layers":[{"kind":"tiled","blocks":[
+            {"block_id":"block:drift","creator_name":"com.superlogical.terminal"},
+            {"block_id":"block:claude","creator_name":"com.superlogical.terminal"}
+        ]}]},
+        {"window_id":"window:w2","label":"tests","layers":[{"kind":"tiled","blocks":[
+            {"block_id":"block:codex","creator_name":"com.superlogical.terminal"},
+            {"block_id":"block:tunnel","creator_name":"com.superlogical.tunnel"}
+        ]}]}
+    ]}"#;
+
+    const WINDOWS_S2: &str = r#"{"session_id":"session:s2","label":"api","windows":[
+        {"window_id":"window:w3","label":"server","layers":[{"kind":"tiled","blocks":[
+            {"block_id":"block:aider","creator_name":"com.superlogical.terminal"}
+        ]}]}
+    ]}"#;
+
+    /// A versioned Claude Code install: `name` is the version it resolved
+    /// to, `argv0` still says how it was launched.
+    const CLAUDE: &str = r#"{"last_exit":null,
+        "foreground":{"pid":201,"name":"2.1.337","invoked_path":"/Users/me/.local/bin/claude","argv0":"claude","cwd":"/repo"},
+        "ancestors":[{"pid":200,"name":"fish","argv0":"-fish","cwd":"/repo"},{"pid":199,"name":"login"}]}"#;
+
+    const VIM: &str = r#"{"foreground":{"pid":301,"name":"vim","invoked_path":null,"argv0":"vim","cwd":"/repo"},
+        "ancestors":[{"pid":300,"name":"zsh","argv0":"-zsh","cwd":"/repo"}]}"#;
+
+    /// codex opened an editor: the editor has the terminal, codex is above it.
+    const CODEX_EDITING: &str = r#"{"foreground":{"pid":402,"name":"nvim","argv0":"nvim","cwd":"/tmp"},
+        "ancestors":[{"pid":401,"name":"codex","argv0":"codex","cwd":"/work"},{"pid":400,"name":"zsh","argv0":"-zsh"}]}"#;
+
+    fn sessions() -> Vec<Session> {
+        parse_sessions(SESSIONS).unwrap()
+    }
+
+    fn panes() -> Vec<Pane> {
+        panes_of(&sessions(), |session| {
+            Ok(match session.session_id.as_str() {
+                "session:s1" => WINDOWS_S1,
+                _ => WINDOWS_S2,
+            }
+            .to_string())
+        })
+        .unwrap()
+    }
+
+    fn probe(agent: &'static str, cwd: &str, status: &str) -> Option<Probe> {
+        Some(Probe {
+            agent,
+            cwd: PathBuf::from(cwd),
+            status: status.to_string(),
+        })
+    }
+
+    /// Aligned with `panes()`: drift, claude, codex, aider.
+    fn probes() -> Vec<Option<Probe>> {
+        vec![
+            None,
+            probe("claude", "/repo", "working"),
+            probe("codex", "/repo", "idle"),
+            probe("aider", "/api", ""),
+        ]
+    }
+
+    #[test]
+    fn only_terminal_blocks_are_panes() {
+        let blocks: Vec<String> = panes().into_iter().map(|pane| pane.block).collect();
+        assert_eq!(
+            blocks,
+            ["block:drift", "block:claude", "block:codex", "block:aider"],
+            "a tunnel block runs no process"
+        );
+        assert!(parse_sessions("not json").is_err());
+        assert!(parse_panes(&sessions()[0], "not json").is_err());
+    }
+
+    #[test]
+    fn a_session_that_vanished_is_skipped() {
+        let panes = panes_of(&sessions(), |session| match session.session_id.as_str() {
+            "session:s1" => Ok(WINDOWS_S1.to_string()),
+            _ => Err(anyhow::anyhow!("session not found")),
+        })
+        .unwrap();
+        assert!(panes.iter().all(|pane| pane.session == "session:s1"));
+        assert_eq!(panes.len(), 3);
+    }
+
+    #[test]
+    fn agents_are_named_by_how_they_were_launched() {
+        assert_eq!(agent_in(CLAUDE), Some(("claude", PathBuf::from("/repo"))));
+        assert_eq!(agent_in(VIM), None);
+        assert_eq!(agent_in(r#"{"foreground":null,"ancestors":[]}"#), None);
+        assert_eq!(agent_in("not json"), None);
+    }
+
+    #[test]
+    fn an_agent_that_opened_an_editor_still_owns_its_pane() {
+        assert_eq!(
+            agent_in(CODEX_EDITING),
+            Some(("codex", PathBuf::from("/work")))
+        );
+    }
+
+    #[test]
+    fn status_is_the_agents_own_record_not_a_subagents() {
+        let json =
+            r#"{"records":[{"id":"a1","state":"working"},{"state":"idle","app":"claude-code"}]}"#;
+        assert_eq!(status_of(json), "idle");
+        assert_eq!(status_of(r#"{"records":[]}"#), "");
+        assert_eq!(status_of("not json"), "");
+    }
+
+    #[test]
+    fn placement_ranks_tab_then_session_and_labels_say_where() {
+        let targets = resolve_targets(&panes(), probes(), Some("block:drift"));
+        let places: Vec<Place> = targets.iter().map(|t| t.place).collect();
+        assert_eq!(
+            places,
+            [Place::SameTab, Place::SameWorkspace, Place::Elsewhere]
+        );
+        assert_eq!(targets[0].label(), "claude · this tab · working");
+        assert_eq!(targets[1].label(), "codex · drift:/repo · idle");
+        // No status segment: aider reports none to Rex.
+        assert_eq!(targets[2].label(), "aider · api:/api");
+        assert_eq!(targets[0].cwd, PathBuf::from("/repo"));
+    }
+
+    #[test]
+    fn drift_drops_out_of_its_own_targets() {
+        let mut probes = probes();
+        probes[0] = probe("claude", "/repo", "idle");
+        let targets = resolve_targets(&panes(), probes, Some("block:drift"));
+        assert!(targets.iter().all(|t| !t.id.ends_with("block:drift")));
+        assert_eq!(targets.len(), 3);
+    }
+
+    #[test]
+    fn outside_rex_everything_is_elsewhere() {
+        let targets = resolve_targets(&panes(), probes(), None);
+        assert_eq!(targets.len(), 3);
+        assert!(targets.iter().all(|t| t.place == Place::Elsewhere));
+        assert_eq!(targets[0].label(), "claude · drift:/repo · working");
+    }
+
+    #[test]
+    fn a_pane_with_no_cwd_falls_back_to_the_tab_name() {
+        let mut probes = probes();
+        probes[2] = probe("codex", "", "");
+        let targets = resolve_targets(&panes(), probes, Some("block:drift"));
+        assert_eq!(targets[1].label(), "codex · drift:tests");
+    }
+
+    #[test]
+    fn a_target_id_carries_its_session() {
+        let targets = resolve_targets(&panes(), probes(), Some("block:drift"));
+        assert_eq!(targets[0].id, "session:s1/block:claude");
+        assert_eq!(
+            split_id(&targets[0].id).unwrap(),
+            ("session:s1", "block:claude")
+        );
+        assert!(split_id("block:claude").is_err());
+    }
+
+    #[test]
+    fn every_call_refuses_to_start_a_server() {
+        assert_eq!(
+            call_args(&["ls", "--json"]),
+            ["--autostart=false", "ls", "--json"]
+        );
+    }
+}
