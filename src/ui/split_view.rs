@@ -68,43 +68,18 @@ pub fn draw(frame: &mut Frame, app: &mut App, header: Rect, content: Rect, halve
             }
         };
 
-        // The inline view's window walk, counted in visual rows: about
+        // The inline view's window walk, counted in split rows: about
         // half the pane above the cursor's row, easing off at both ends
         // of the file so the pane stays full. The wheel offset and the
-        // click pin count visual rows here.
+        // click pin count split rows here.
         let cursor_row = row_of.get(paint.cursor).copied().unwrap_or(0);
         let centered = centered_top(|at| build(at).len(), cursor_row, height);
-        // The pin is a view line; its visual row is what stays on top.
+        // The pin is a view line; its split row is what stays on top.
         let pinned = pending_top.and_then(|line| row_of.get(line).copied());
-        let mut top = scrolled_top(centered, view_offset, pinned, rows.len());
-        let mut lines = Vec::with_capacity(height);
-        let mut map = Vec::with_capacity(height);
-        let mut at = top;
-        while at < rows.len() && lines.len() < height {
-            for (line, entry) in build(at) {
-                if lines.len() == height {
-                    break;
-                }
-                lines.push(line);
-                map.push(entry);
-            }
-            at += 1;
-        }
-        while lines.len() < height && top > 0 {
-            top -= 1;
-            for (nth, (line, entry)) in build(top).into_iter().enumerate() {
-                lines.insert(nth, line);
-                map.insert(nth, entry);
-            }
-        }
-        // A bottom-anchored pull may overshoot; the pulled-in row then
-        // shows only its tail.
-        if lines.len() > height {
-            let cut = lines.len() - height;
-            lines.drain(..cut);
-            map.drain(..cut);
-        }
-        (lines, map, top as isize - centered as isize)
+        let top = scrolled_top(centered, view_offset, pinned, rows.len());
+        let (shown, first) = window(build, rows.len(), top, height);
+        let (lines, map): (Vec<_>, Vec<_>) = shown.into_iter().unzip();
+        (lines, map, first as isize - centered as isize)
     };
     app.code.view_offset = offset;
     app.code.row_map = row_map;
@@ -133,6 +108,45 @@ fn scrolled_top(centered: usize, offset: isize, pinned: Option<usize>, total: us
     pinned
         .unwrap_or_else(|| centered.saturating_add_signed(offset))
         .min(total.saturating_sub(1))
+}
+
+/// The pane's screen rows for a window whose first split row is `top`:
+/// the rows from `top` down and, where the file ends before the pane is
+/// full, earlier rows pulled in above them. Also the row the next frame
+/// starts from to draw this window again.
+fn window<T>(
+    build: impl Fn(usize) -> Vec<T>,
+    total: usize,
+    mut top: usize,
+    height: usize,
+) -> (Vec<T>, usize) {
+    let mut shown = Vec::with_capacity(height);
+    let mut at = top;
+    while at < total && shown.len() < height {
+        for row in build(at) {
+            if shown.len() == height {
+                break;
+            }
+            shown.push(row);
+        }
+        at += 1;
+    }
+    while shown.len() < height && top > 0 {
+        top -= 1;
+        for (nth, row) in build(top).into_iter().enumerate() {
+            shown.insert(nth, row);
+        }
+    }
+    // A bottom-anchored pull may overshoot; the pulled-in row then
+    // shows only its tail. Starting the next frame at that row would
+    // show it whole and push the file's end off the pane, so the row
+    // below it is the one handed back.
+    if shown.len() > height {
+        let cut = shown.len() - height;
+        shown.drain(..cut);
+        top += 1;
+    }
+    (shown, top)
 }
 
 /// Zip two halves into screen rows. The pair is as tall as its taller
@@ -323,5 +337,41 @@ mod tests {
         // A pinned row overrides the centering and the offset.
         assert_eq!(scrolled_top(40, 3, Some(7), 100), 7);
         assert_eq!(scrolled_top(0, 0, None, 0), 0);
+    }
+
+    /// Screen rows as (split row, nth screen row of it), for split rows
+    /// of these heights.
+    fn rows_of(heights: &[usize]) -> impl Fn(usize) -> Vec<(usize, usize)> + '_ {
+        move |at| (0..heights[at]).map(|nth| (at, nth)).collect()
+    }
+
+    #[test]
+    fn the_window_fills_the_pane_down_from_its_top_row() {
+        let (shown, first) = window(rows_of(&[1, 2, 2, 1]), 4, 1, 3);
+        // The pane ends inside the third row.
+        assert_eq!(shown, vec![(1, 0), (1, 1), (2, 0)]);
+        assert_eq!(first, 1);
+    }
+
+    #[test]
+    fn a_window_past_the_end_of_the_file_pulls_rows_in_above() {
+        let (shown, first) = window(rows_of(&[1, 1, 1, 1, 1]), 5, 4, 3);
+        assert_eq!(shown, vec![(2, 0), (3, 0), (4, 0)]);
+        assert_eq!(first, 2);
+        // A file shorter than the pane shows whole.
+        let (shown, first) = window(rows_of(&[1, 2]), 2, 1, 9);
+        assert_eq!(shown, vec![(0, 0), (1, 0), (1, 1)]);
+        assert_eq!(first, 0);
+    }
+
+    #[test]
+    fn a_window_cut_at_the_end_of_the_file_draws_the_same_again() {
+        // Pulling the three-row line in overshoots the pane by two, so
+        // only its last row shows.
+        let heights = [1, 3, 1, 1, 1];
+        let (shown, first) = window(rows_of(&heights), 5, 4, 4);
+        assert_eq!(shown, vec![(1, 2), (2, 0), (3, 0), (4, 0)]);
+        // The next frame starts from the row handed back.
+        assert_eq!(window(rows_of(&heights), 5, first, 4), (shown, first));
     }
 }

@@ -67,6 +67,17 @@ impl RowEntry {
         };
         seg.map_or(0, |(line, _)| line)
     }
+
+    /// Is this the first screen row of what it shows, rather than a
+    /// wrapped continuation?
+    pub fn starts_row(self) -> bool {
+        match self {
+            RowEntry::Full((_, start)) => start == 0,
+            RowEntry::Halves { left, right, .. } => {
+                left.into_iter().chain(right).all(|(_, start)| start == 0)
+            }
+        }
+    }
 }
 
 /// How the code pane lays a diff out: removed lines above the added
@@ -184,9 +195,14 @@ impl CodeView {
     }
 
     /// Mouse click: place the cursor on a view line without scrolling —
-    /// the top row stays where the last render put it.
+    /// the top row stays where the last render put it. A pane anchored
+    /// at the end of the file may start inside a wrapped line; the pin
+    /// is then the first row shown whole, and the renderer pulls the
+    /// same tail in above it.
     pub fn click_cursor(&mut self, line: usize, len: usize) {
-        self.pending_top = self.row_map.first().map(|entry| entry.line());
+        let map = &self.row_map;
+        let top = map.iter().find(|entry| entry.starts_row()).or(map.first());
+        self.pending_top = top.map(|entry| entry.line());
         self.cursor = line.min(len.saturating_sub(1));
         self.view_offset = 0;
     }
@@ -360,6 +376,27 @@ mod tests {
         }];
         code.click_cursor(20, 100);
         assert_eq!(code.take_pending_top(), Some(14));
+    }
+
+    #[test]
+    fn a_click_under_a_cut_top_row_pins_the_first_whole_row() {
+        let mut code = CodeView::new();
+        // The pane starts inside line 14: its last wrapped row is on top.
+        code.row_map = vec![
+            RowEntry::Halves {
+                left: None,
+                right: Some((14, 30)),
+                right_x: 41,
+            },
+            RowEntry::Halves {
+                left: Some((15, 0)),
+                right: Some((16, 0)),
+                right_x: 41,
+            },
+            RowEntry::Full((17, 0)),
+        ];
+        code.click_cursor(17, 100);
+        assert_eq!(code.take_pending_top(), Some(15));
     }
 
     #[test]
