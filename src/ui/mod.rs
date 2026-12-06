@@ -7,6 +7,7 @@ mod icons;
 mod lang_prompt;
 mod peek;
 mod picker;
+mod split_view;
 mod status_bar;
 
 use ratatui::Frame;
@@ -90,6 +91,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     // new side only. The diff comes back when it closes.
     if app.peek().is_some() {
         peek::draw(frame, app, code_header, code_content);
+    } else if let Some(halves) = app.split_halves() {
+        split_view::draw(frame, app, code_header, code_content, halves);
     } else {
         diff_view::draw(frame, app, code_header, code_content);
     }

@@ -68,6 +68,15 @@ impl RowEntry {
     }
 }
 
+/// How the code pane lays a diff out: removed lines above the added
+/// ones, or the old side beside the new.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiffLayout {
+    #[default]
+    Inline,
+    Split,
+}
+
 pub struct CodeView {
     /// Cursor line within the view's flattened lines; the viewport keeps
     /// it centered.

@@ -49,9 +49,9 @@ use crate::vcs::model::{
 };
 use crate::vcs::{self, Vcs};
 
-use code_view::{CodeView, TextPos};
+use code_view::{CodeView, DiffLayout, TextPos};
 use compose::{Compose, ComposeKind};
-use panes::PaneLayout;
+use panes::{Halves, PaneLayout, code_halves};
 use peek::Peek;
 use picker::pr_label;
 pub use picker::{
@@ -277,6 +277,9 @@ pub struct App {
     /// How the tree arranges the files: review groups (code, tests,
     /// docs…) or plain directories.
     tree_layout: Layout,
+    /// How the code pane lays the diff out. Render-only: the view's
+    /// rows, the cursor and every selection are the same in both.
+    diff_layout: DiffLayout,
     /// Files of the list that are machine-written (lockfiles, codegen):
     /// dimmed in the tree and stepped over by file navigation.
     generated: HashSet<PathBuf>,
@@ -350,6 +353,7 @@ impl App {
             picker_search_input: false,
             checks_by_target: HashMap::new(),
             tree_layout: config.tree_layout,
+            diff_layout: DiffLayout::default(),
             generated: HashSet::new(),
             quit: false,
         };
@@ -385,6 +389,20 @@ impl App {
     /// The open peek, if any.
     pub fn peek(&self) -> Option<&Peek> {
         self.peek.as_ref()
+    }
+
+    /// The halves the code pane renders side by side in, or `None` when
+    /// it reads inline: the layout is inline, the view has no rows to
+    /// pair (binary, too large, unchanged), or the pane is too narrow
+    /// for two halves.
+    pub fn split_halves(&self) -> Option<Halves> {
+        if self.diff_layout != DiffLayout::Split {
+            return None;
+        }
+        if !matches!(self.current_view(), Some(FileView::Sections { .. })) {
+            return None;
+        }
+        code_halves(self.layout.code_area.width)
     }
 
     /// The language-install prompt to draw, if one is being offered.

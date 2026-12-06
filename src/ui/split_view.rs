@@ -1,0 +1,302 @@
+//! The side-by-side view: the inline view's rows laid out as an old half
+//! and a new half around a divider. Display only — the cursor,
+//! selections and the row map stay on flat view lines, and the rows
+//! themselves come from the inline view's painter.
+
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+
+use crate::app::App;
+use crate::app::code_view::RowEntry;
+use crate::app::panes::Halves;
+use crate::forge::model::Side;
+use crate::processor::view::{FlatLine, SplitRow, split_row_of, split_rows};
+use crate::ui::CODE_GUTTER;
+use crate::ui::diff_view::{self, RowPaint};
+
+/// One half of a pair: its view line and that line's wrapped rows, each
+/// with the chars consumed before it.
+type Half = (usize, Vec<(Line<'static>, usize)>);
+
+pub fn draw(frame: &mut Frame, app: &mut App, header: Rect, content: Rect, halves: Halves) {
+    diff_view::draw_header(frame, app, header);
+    let height = content.height as usize;
+    let width = content.width as usize;
+    let gutter = CODE_GUTTER as usize;
+    app.code.take_pending_top();
+    let (lines, row_map) = {
+        let paint = RowPaint::new(app);
+        let divider = Style::default().fg(paint.theme.muted);
+        let flats: Vec<FlatLine> = app
+            .current_view()
+            .map(|view| view.flat_lines().collect())
+            .unwrap_or_default();
+        let rows = split_rows(&flats);
+        let row_of = split_row_of(&rows, flats.len());
+        let half = |index: Option<usize>, side: Side, cells: u16| -> Option<Half> {
+            let index = index?;
+            let line = paint.line(index, &flats[index], side);
+            let wrapped = diff_view::wrap_line(line, cells as usize, gutter)
+                .into_iter()
+                .map(|(row, start)| (paint.style_row(index, row), start))
+                .collect();
+            Some((index, wrapped))
+        };
+        // The screen rows of one visual row, with their row map entries.
+        let build = |at: usize| -> Vec<(Line<'static>, RowEntry)> {
+            match rows[at] {
+                SplitRow::Full(index) => {
+                    let line = paint.line(index, &flats[index], Side::New);
+                    diff_view::wrap_line(line, width, gutter)
+                        .into_iter()
+                        .map(|(row, start)| {
+                            let entry = RowEntry::Full((index, start));
+                            (paint.style_row(index, row), entry)
+                        })
+                        .collect()
+                }
+                SplitRow::Pair { left, right } => join_halves(
+                    half(left, Side::Old, halves.left),
+                    half(right, Side::New, halves.right),
+                    halves,
+                    divider,
+                ),
+            }
+        };
+
+        // The inline view's window walk, counted in visual rows: about
+        // half the pane above the cursor's row, easing off at both ends
+        // of the file so the pane stays full.
+        let cursor_row = row_of.get(paint.cursor).copied().unwrap_or(0);
+        let mut top = centered_top(|at| build(at).len(), cursor_row, height);
+        let mut lines = Vec::with_capacity(height);
+        let mut map = Vec::with_capacity(height);
+        let mut at = top;
+        while at < rows.len() && lines.len() < height {
+            for (line, entry) in build(at) {
+                if lines.len() == height {
+                    break;
+                }
+                lines.push(line);
+                map.push(entry);
+            }
+            at += 1;
+        }
+        while lines.len() < height && top > 0 {
+            top -= 1;
+            for (nth, (line, entry)) in build(top).into_iter().enumerate() {
+                lines.insert(nth, line);
+                map.insert(nth, entry);
+            }
+        }
+        // A bottom-anchored pull may overshoot; the pulled-in row then
+        // shows only its tail.
+        if lines.len() > height {
+            let cut = lines.len() - height;
+            lines.drain(..cut);
+            map.drain(..cut);
+        }
+        (lines, map)
+    };
+    app.code.view_offset = 0;
+    app.code.row_map = row_map;
+    frame.render_widget(Paragraph::new(lines), content);
+}
+
+/// The visual row that puts about half the pane above `cursor`: walk up
+/// while the rows above it still fit in that half.
+fn centered_top(height_of: impl Fn(usize) -> usize, cursor: usize, pane: usize) -> usize {
+    let mut top = cursor;
+    let mut above = 0;
+    while top > 0 {
+        let h = height_of(top - 1);
+        if above + h > pane / 2 {
+            break;
+        }
+        top -= 1;
+        above += h;
+    }
+    top
+}
+
+/// Zip two halves into screen rows. The pair is as tall as its taller
+/// half; where a half has no row — the blank facing an unpaired line, or
+/// a half that wrapped to fewer rows — its cells stay blank and its side
+/// of the entry is `None`.
+fn join_halves(
+    left: Option<Half>,
+    right: Option<Half>,
+    halves: Halves,
+    divider: Style,
+) -> Vec<(Line<'static>, RowEntry)> {
+    let (left_line, left_rows) = left.unzip();
+    let (right_line, right_rows) = right.unzip();
+    let mut left_rows = left_rows.unwrap_or_default().into_iter();
+    let mut right_rows = right_rows.unwrap_or_default().into_iter();
+    let height = left_rows.len().max(right_rows.len());
+    (0..height)
+        .map(|_| {
+            let (left_row, left_start) = left_rows.next().unzip();
+            let (right_row, right_start) = right_rows.next().unzip();
+            let mut spans = fit(left_row, halves.left);
+            spans.push(Span::styled("│", divider));
+            spans.extend(fit(right_row, halves.right));
+            let entry = RowEntry::Halves {
+                left: left_line.zip(left_start),
+                right: right_line.zip(right_start),
+                right_x: halves.right_x,
+            };
+            (Line::from(spans), entry)
+        })
+        .collect()
+}
+
+/// The cells of one half on one screen row, exactly `cells` wide. Both
+/// halves share a `Line`, so the row's own style (cursorline, selection)
+/// is folded into its spans and its padding rather than left on the
+/// line, where it would cross the divider.
+fn fit(row: Option<Line<'static>>, cells: u16) -> Vec<Span<'static>> {
+    let cells = cells as usize;
+    let Some(row) = row else {
+        return vec![Span::raw(" ".repeat(cells))];
+    };
+    let pad = cells.saturating_sub(row.width());
+    let style = row.style;
+    let mut spans: Vec<Span<'static>> = row
+        .spans
+        .into_iter()
+        .map(|span| Span::styled(span.content, style.patch(span.style)))
+        .collect();
+    spans.push(Span::styled(" ".repeat(pad), style));
+    spans
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::style::Color;
+
+    const HALVES: Halves = Halves {
+        left: 8,
+        right_x: 9,
+        right: 8,
+    };
+
+    fn half(line: usize, rows: &[(&str, usize)]) -> Option<Half> {
+        let rows = rows
+            .iter()
+            .map(|(text, start)| (Line::from(text.to_string()), *start))
+            .collect();
+        Some((line, rows))
+    }
+
+    fn texts(rows: &[(Line<'static>, RowEntry)]) -> Vec<String> {
+        rows.iter()
+            .map(|(line, _)| line.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect()
+    }
+
+    fn entries(rows: &[(Line<'static>, RowEntry)]) -> Vec<RowEntry> {
+        rows.iter().map(|(_, entry)| *entry).collect()
+    }
+
+    #[test]
+    fn a_pair_is_as_tall_as_its_taller_half() {
+        let rows = join_halves(
+            half(3, &[("old", 0)]),
+            half(5, &[("new one", 0), ("  two", 9), ("  three", 14)]),
+            HALVES,
+            Style::default(),
+        );
+        assert_eq!(
+            texts(&rows),
+            vec![
+                "old     │new one ",
+                "        │  two   ",
+                "        │  three "
+            ]
+        );
+        // Under the shorter half the entry names only the other one.
+        assert_eq!(
+            entries(&rows),
+            vec![
+                RowEntry::Halves {
+                    left: Some((3, 0)),
+                    right: Some((5, 0)),
+                    right_x: 9
+                },
+                RowEntry::Halves {
+                    left: None,
+                    right: Some((5, 9)),
+                    right_x: 9
+                },
+                RowEntry::Halves {
+                    left: None,
+                    right: Some((5, 14)),
+                    right_x: 9
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unpaired_line_faces_blank_cells() {
+        let rows = join_halves(half(3, &[("gone", 0)]), None, HALVES, Style::default());
+        assert_eq!(texts(&rows), vec!["gone    │        "]);
+        assert_eq!(
+            entries(&rows),
+            vec![RowEntry::Halves {
+                left: Some((3, 0)),
+                right: None,
+                right_x: 9
+            }]
+        );
+    }
+
+    #[test]
+    fn a_row_background_stays_on_its_own_half() {
+        let mut line = Line::from("old");
+        line.style = Style::default().bg(Color::Blue);
+        let rows = join_halves(
+            Some((3, vec![(line, 0)])),
+            half(5, &[("new", 0)]),
+            HALVES,
+            Style::default(),
+        );
+        let (joined, _) = &rows[0];
+        // The text and its padding carry the cursorline; the divider and
+        // the right half do not, and nothing is left on the line itself.
+        assert_eq!(joined.spans[0].style.bg, Some(Color::Blue));
+        assert_eq!(joined.spans[1].style.bg, Some(Color::Blue));
+        assert!(joined.spans[2..].iter().all(|span| span.style.bg.is_none()));
+        assert_eq!(joined.style, Style::default());
+    }
+
+    #[test]
+    fn every_screen_row_fills_the_pane_exactly() {
+        // Wide chars pad by cells, not chars.
+        let rows = join_halves(
+            half(1, &[("日本語", 0), ("x", 3)]),
+            half(2, &[("ab", 0)]),
+            HALVES,
+            Style::default(),
+        );
+        for (line, _) in &rows {
+            assert_eq!(line.width(), 17);
+        }
+    }
+
+    #[test]
+    fn the_window_centers_on_the_cursor_by_wrapped_heights() {
+        assert_eq!(centered_top(|_| 1, 50, 20), 40);
+        // Rows two screen rows tall: only five fit in the half above.
+        assert_eq!(centered_top(|_| 2, 50, 20), 45);
+        // One tall row just above the cursor takes most of that half.
+        assert_eq!(centered_top(|at| if at == 49 { 9 } else { 1 }, 50, 20), 48);
+        // Near the top of the file there is nothing more to walk up to.
+        assert_eq!(centered_top(|_| 1, 3, 20), 0);
+    }
+}
