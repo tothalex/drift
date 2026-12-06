@@ -387,12 +387,12 @@ surfaces unless you widen `socketControlMode`). An agent split in
 drift's own tab wins outright — the drift-beside-claude layout never
 shows a picker. Otherwise one agent pane and the prompt goes straight
 there; several and a picker asks (closest first, each row saying where
-its agent is — "this tab", or its workspace and tab names — and
-preselecting the last one used). Inside the compose box `↑`/`↓` re-aim
-the prompt at another session at any point — the title follows. The
-choice sticks: once a prompt has gone to a session, later sends aim
-there directly until that pane goes away. The `[agent]` config section
-can pin a target for good:
+its agent is — "this tab", or its workspace and tab names, in Rex its
+session and working directory — and preselecting the last one used).
+Inside the compose box `↑`/`↓` re-aim the prompt at another session at
+any point — the title follows. The choice sticks: once a prompt has gone
+to a session, later sends aim there directly until that pane goes away.
+The `[agent]` config section can pin a target for good:
 
 ```toml
 [agent]
