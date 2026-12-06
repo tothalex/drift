@@ -2822,7 +2822,7 @@ impl App {
     fn toggle_split(&mut self) {
         self.diff_layout = self.diff_layout.other();
         self.code.view_offset = 0;
-        self.notice = Some(format!("diff: {}", self.diff_layout.name()));
+        self.notice = Some(self.diff_layout.notice(self.layout.code_area.width));
     }
 
     /// Mark the list's generated files: the repository's attributes
@@ -3636,6 +3636,18 @@ mod tests {
         app.toggle_split();
         assert_eq!(app.diff_layout, DiffLayout::Inline);
         assert_eq!(app.notice.as_deref(), Some("diff: inline"));
+    }
+
+    #[test]
+    fn split_on_a_narrow_pane_says_why_it_reads_inline() {
+        let mut app = two_branch_app();
+        app.layout.code_area.width = 50;
+        app.toggle_split();
+        // The layout is on all the same: widening the pane splits it.
+        assert_eq!(app.diff_layout, DiffLayout::Split);
+        assert_eq!(app.split_halves(), None);
+        let notice = app.notice.clone().unwrap_or_default();
+        assert!(notice.contains("inline"), "{notice}");
     }
 
     fn parts(command: &std::process::Command) -> (String, Vec<String>) {

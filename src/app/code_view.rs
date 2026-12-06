@@ -1,6 +1,7 @@
 //! Code-view state: the centered cursor, free-scroll offset, and the two
 //! selection kinds (visual line mode and mouse char selection).
 
+use crate::app::panes::{MIN_SPLIT_WIDTH, code_halves};
 use crate::ui::CODE_GUTTER;
 
 /// (view line, character column) — a text position in the code view.
@@ -92,6 +93,18 @@ impl DiffLayout {
             DiffLayout::Inline => "inline",
             DiffLayout::Split => "split",
         }
+    }
+
+    /// What `|` reports: the layout now on, and — when that is split but
+    /// a code pane `pane_width` cells wide cannot hold two halves — why
+    /// the pane still reads inline.
+    pub fn notice(self, pane_width: u16) -> String {
+        if self == DiffLayout::Split && code_halves(pane_width).is_none() {
+            return format!(
+                "diff: split needs a {MIN_SPLIT_WIDTH}-column pane, this one has {pane_width} — showing inline"
+            );
+        }
+        format!("diff: {}", self.name())
     }
 }
 
@@ -348,5 +361,19 @@ mod tests {
         assert_eq!(DiffLayout::Split.other(), DiffLayout::Inline);
         assert_eq!(DiffLayout::Inline.name(), "inline");
         assert_eq!(DiffLayout::Split.name(), "split");
+    }
+
+    #[test]
+    fn the_layout_notice_says_why_a_narrow_pane_stays_inline() {
+        assert_eq!(DiffLayout::Inline.notice(200), "diff: inline");
+        assert_eq!(DiffLayout::Split.notice(200), "diff: split");
+        assert_eq!(DiffLayout::Split.notice(61), "diff: split");
+        let narrow = DiffLayout::Split.notice(50);
+        assert!(
+            narrow.contains("61") && narrow.contains("50") && narrow.contains("inline"),
+            "{narrow}"
+        );
+        // The inline layout fits any pane.
+        assert_eq!(DiffLayout::Inline.notice(50), "diff: inline");
     }
 }
