@@ -66,7 +66,7 @@ impl Bridge for Rex {
         let panes = panes_of(&sessions, |session| {
             self.call(&["window", "ls", "-s", &session.session_id, "--json"])
         })?;
-        let probes = self.probe_all(&panes);
+        let probes = settle(self.probe_all(&panes))?;
         Ok(resolve_targets(&panes, probes, self.own_block.as_deref()))
     }
 
@@ -87,8 +87,9 @@ impl Rex {
     }
 
     /// One `rex` call per pane, side by side: each costs about 30 ms, and
-    /// a dozen panes in a row would stall the `s` key.
-    fn probe_all(&self, panes: &[Pane]) -> Vec<Option<Probe>> {
+    /// a dozen panes in a row would stall the `s` key. Drift's own pane
+    /// is not asked.
+    fn probe_all(&self, panes: &[Pane]) -> Vec<Option<Result<Option<Probe>>>> {
         std::thread::scope(|scope| {
             let handles: Vec<_> = panes
                 .iter()
@@ -99,14 +100,14 @@ impl Rex {
                 .collect();
             handles
                 .into_iter()
-                .map(|handle| handle.and_then(|handle| handle.join().ok().flatten()))
+                .map(|handle| handle.and_then(|handle| handle.join().ok()))
                 .collect()
         })
     }
 
     /// The agent in a pane, if one runs there. Only an agent's status is
-    /// worth a second call, and a pane that closed meanwhile is no agent.
-    fn probe(&self, pane: &Pane) -> Option<Probe> {
+    /// worth a second call.
+    fn probe(&self, pane: &Pane) -> Result<Option<Probe>> {
         let method = |name| {
             self.call(&[
                 "block",
@@ -118,11 +119,13 @@ impl Rex {
                 name,
             ])
         };
-        let (agent, cwd) = agent_in(&method("process").ok()?)?;
+        let Some((agent, cwd)) = agent_in(&method("process")?) else {
+            return Ok(None);
+        };
         let status = method("program_status")
             .map(|json| status_of(&json))
             .unwrap_or_default();
-        Some(Probe { agent, cwd, status })
+        Ok(Some(Probe { agent, cwd, status }))
     }
 }
 
@@ -221,19 +224,29 @@ fn parse_panes(session: &Session, json: &str) -> Result<Vec<Pane>> {
 }
 
 /// Every session's panes. A session can close between `rex ls` and its
-/// own listing; the others still hold agents worth sending to.
+/// own listing; the others still hold agents worth sending to. When no
+/// session lists at all, the failure is not a race, and it is the
+/// answer.
 fn panes_of(
     sessions: &[Session],
     windows_of: impl Fn(&Session) -> Result<String>,
 ) -> Result<Vec<Pane>> {
     let mut panes = Vec::new();
+    let mut listed = false;
+    let mut failure = None;
     for session in sessions {
-        let Ok(json) = windows_of(session) else {
-            continue;
-        };
-        panes.extend(parse_panes(session, &json)?);
+        match windows_of(session) {
+            Ok(json) => {
+                listed = true;
+                panes.extend(parse_panes(session, &json)?);
+            }
+            Err(err) => failure = failure.or(Some(err)),
+        }
     }
-    Ok(panes)
+    match failure {
+        Some(err) if !listed => Err(err),
+        _ => Ok(panes),
+    }
 }
 
 /// A block's `process` reply: what holds the terminal, and the chain
@@ -310,6 +323,23 @@ fn status_of(status_json: &str) -> String {
         })
         .and_then(|record| record.state)
         .unwrap_or_default()
+}
+
+/// What the probes found, pane by pane. A pane can close between the
+/// listing and its probe, and is then simply no agent; but when no
+/// probe was answered at all, Rex is refusing the call, and its error
+/// says more than "no agent pane" would.
+fn settle(outcomes: Vec<Option<Result<Option<Probe>>>>) -> Result<Vec<Option<Probe>>> {
+    let answered = outcomes.iter().flatten().any(Result::is_ok);
+    let mut probes = Vec::with_capacity(outcomes.len());
+    for outcome in outcomes {
+        match outcome {
+            Some(Err(err)) if !answered => return Err(err),
+            Some(Ok(probe)) => probes.push(probe),
+            _ => probes.push(None),
+        }
+    }
+    Ok(probes)
 }
 
 /// `probes` is aligned with `panes`.
@@ -476,12 +506,72 @@ mod tests {
         assert_eq!(panes.len(), 3);
     }
 
+    /// One session closing is a race; every listing failing is Rex
+    /// refusing the call, and "no agent pane" would hide why.
+    #[test]
+    fn a_listing_that_fails_for_every_session_is_an_error() {
+        let failed = panes_of(&sessions(), |_| {
+            Err(anyhow::anyhow!("rex: no such command"))
+        });
+        assert_eq!(failed.err().unwrap().to_string(), "rex: no such command");
+        let none = panes_of(&[], |_| Err(anyhow::anyhow!("never asked")));
+        assert!(none.unwrap().is_empty());
+    }
+
+    #[test]
+    fn probes_that_all_failed_say_why() {
+        let failed = || Some(Err(anyhow::anyhow!("rex: no such method")));
+        // Drift's own pane is never probed: it answers for nothing.
+        let settled = settle(vec![None, failed(), failed()]);
+        assert_eq!(settled.err().unwrap().to_string(), "rex: no such method");
+    }
+
+    #[test]
+    fn a_pane_that_closed_mid_probe_is_just_no_agent() {
+        let closed = Some(Err(anyhow::anyhow!("block not found")));
+        let settled = settle(vec![
+            None,
+            closed,
+            Some(Ok(probe("claude", "/repo", "idle"))),
+            Some(Ok(None)),
+        ])
+        .unwrap();
+        let agents: Vec<Option<&str>> = settled
+            .iter()
+            .map(|probe| probe.as_ref().map(|probe| probe.agent))
+            .collect();
+        assert_eq!(agents, [None, None, Some("claude"), None]);
+        assert_eq!(settle(vec![None]).unwrap().len(), 1);
+    }
+
     #[test]
     fn agents_are_named_by_how_they_were_launched() {
         assert_eq!(agent_in(CLAUDE), Some(("claude", PathBuf::from("/repo"))));
         assert_eq!(agent_in(VIM), None);
         assert_eq!(agent_in(r#"{"foreground":null,"ancestors":[]}"#), None);
         assert_eq!(agent_in("not json"), None);
+    }
+
+    /// `argv0` can be a whole path, or say nothing useful: the path a
+    /// process was invoked by and its executable's name still count.
+    #[test]
+    fn any_of_a_process_names_can_name_the_agent() {
+        let named = |process: &str| {
+            let json = format!(r#"{{"foreground":{process},"ancestors":[]}}"#);
+            agent_in(&json).map(|(agent, _)| agent)
+        };
+        assert_eq!(
+            named(r#"{"argv0":"/opt/homebrew/bin/codex","name":"codex-aarch64"}"#),
+            Some("codex")
+        );
+        assert_eq!(
+            named(r#"{"argv0":"node","invoked_path":"/usr/local/bin/gemini","name":"node"}"#),
+            Some("gemini")
+        );
+        assert_eq!(
+            named(r#"{"argv0":null,"invoked_path":null,"name":"aider"}"#),
+            Some("aider")
+        );
     }
 
     #[test]
@@ -497,6 +587,10 @@ mod tests {
         let json =
             r#"{"records":[{"id":"a1","state":"working"},{"state":"idle","app":"claude-code"}]}"#;
         assert_eq!(status_of(json), "idle");
+        assert_eq!(
+            status_of(r#"{"records":[{"id":null,"state":"done"}]}"#),
+            "done"
+        );
         assert_eq!(status_of(r#"{"records":[]}"#), "");
         assert_eq!(status_of("not json"), "");
     }
@@ -539,6 +633,22 @@ mod tests {
         probes[2] = probe("codex", "", "");
         let targets = resolve_targets(&panes(), probes, Some("block:drift"));
         assert_eq!(targets[1].label(), "codex · drift:tests");
+    }
+
+    #[test]
+    fn an_unlabelled_session_falls_back_to_the_directory_then_the_block() {
+        let panes: Vec<Pane> = panes()
+            .into_iter()
+            .map(|pane| Pane {
+                session_label: String::new(),
+                ..pane
+            })
+            .collect();
+        let mut probes = probes();
+        probes[3] = probe("aider", "", "");
+        let targets = resolve_targets(&panes, probes, Some("block:drift"));
+        assert_eq!(targets[1].label(), "codex · /repo · idle");
+        assert_eq!(targets[2].label(), "aider · block:aider");
     }
 
     #[test]
