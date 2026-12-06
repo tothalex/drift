@@ -59,6 +59,13 @@ impl CodeView {
         self.view_offset = 0;
     }
 
+    /// Open a freshly loaded view on `line` rather than its middle.
+    pub fn place_cursor(&mut self, line: usize) {
+        self.pending_center = false;
+        self.cursor = line;
+        self.view_offset = 0;
+    }
+
     pub fn move_cursor(&mut self, delta: isize, len: usize) {
         let last = len.saturating_sub(1);
         self.cursor = self.cursor.saturating_add_signed(delta).min(last);
@@ -136,6 +143,17 @@ mod tests {
         assert_eq!(code.view_offset, 0);
         assert_eq!(code.take_pending_top(), Some(10));
         assert_eq!(code.take_pending_top(), None);
+    }
+
+    #[test]
+    fn a_placed_cursor_is_not_recentered_by_the_next_render() {
+        let mut code = CodeView::new();
+        code.reset_for_new_view();
+        code.view_offset = 5;
+        code.place_cursor(42);
+        code.apply_pending_center(20, 100);
+        assert_eq!(code.cursor, 42);
+        assert_eq!(code.view_offset, 0);
     }
 
     #[test]

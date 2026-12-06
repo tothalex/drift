@@ -1281,7 +1281,11 @@ impl App {
                         self.open_agent_compose(picker.targets, picker.cursor, picker.ctx);
                     }
                     Some(Picker::Agent(_)) => {}
-                    Some(Picker::History(panel)) => self.picker = Some(Picker::History(panel)),
+                    Some(Picker::History(panel)) => match panel.steps.get(panel.cursor).cloned() {
+                        Some(step) => self.review_line_commit(step)?,
+                        // Nothing to pick yet: the panel stays up.
+                        None => self.picker = Some(Picker::History(panel)),
+                    },
                     None => {}
                 }
             }
@@ -1765,6 +1769,33 @@ impl App {
 
     fn notice_not_committed(&mut self) {
         self.notice = Some(format!("this line is {}", blame::NOT_COMMITTED));
+    }
+
+    /// Review the commit a history step names — the scope picker's
+    /// single-commit review — opened on the step's file and line.
+    fn review_line_commit(&mut self, step: LineCommit) -> Result<()> {
+        self.set_scope(Scope::Commit(step.commit.id.clone()))?;
+        let row = self
+            .files
+            .iter()
+            .position(|file| file.path == step.path)
+            .and_then(|index| self.nav.row_of_file(index));
+        if let Some(row) = row {
+            self.nav.set_cursor(row, self.tree_viewport());
+            self.sync_current()?;
+            let line = self
+                .current_view()
+                .and_then(|view| view.row_of_lineno(step.lineno));
+            if let Some(line) = line {
+                self.code.place_cursor(line);
+            }
+            self.focus = Pane::Code;
+        }
+        self.notice = Some(format!(
+            "reviewing {} — B picks the scope back",
+            step.commit.short_id
+        ));
+        Ok(())
     }
 
     // --- pull-request integration ---

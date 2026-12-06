@@ -1229,3 +1229,33 @@ fn line_history_stops_at_the_cap() {
     assert_eq!(steps[0].commit.summary, "round 24");
     assert_eq!(steps[19].commit.summary, "round 5");
 }
+
+#[test]
+fn a_history_step_opens_as_a_single_commit_review() {
+    let tmp = history_fixture();
+    let vcs = detect(tmp.path()).unwrap();
+    let mut cmp = vcs.comparison(Some("master")).unwrap();
+    let verse = changed(vcs.as_ref(), &cmp, "verse.txt");
+    // "two" is older than the comparison's ancestor ("three").
+    let row = diff_row(vcs.as_ref(), &cmp, &verse, Removed, "BETA!");
+    let step = vcs.line_history(&cmp, &verse, &row).unwrap().remove(1);
+    assert!(
+        vcs.commits(&cmp)
+            .unwrap()
+            .iter()
+            .all(|c| c.id != step.commit.id)
+    );
+
+    cmp.scope = Scope::Commit(step.commit.id.clone());
+    let file = changed(vcs.as_ref(), &cmp, step.path.to_str().unwrap());
+    let FileDiff::Text { hunks } = vcs.file_diff(&cmp, &file).unwrap() else {
+        panic!("expected text diff");
+    };
+    let row = hunks
+        .iter()
+        .flat_map(|hunk| &hunk.lines)
+        .find(|line| line.new_lineno == Some(step.lineno))
+        .unwrap();
+    assert_eq!(row.kind, LineKind::Added);
+    assert_eq!(row.content, "BETA");
+}
