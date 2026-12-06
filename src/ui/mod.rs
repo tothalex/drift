@@ -92,8 +92,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if app.peek().is_some() {
         peek::draw(frame, app, code_header, code_content);
     } else if let Some(halves) = app.split_halves() {
+        app.code.drawing_split(true);
         split_view::draw(frame, app, code_header, code_content, halves);
     } else {
+        app.code.drawing_split(false);
         diff_view::draw(frame, app, code_header, code_content);
     }
     status_bar::draw(frame, app, status);

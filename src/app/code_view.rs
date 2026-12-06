@@ -133,8 +133,11 @@ pub struct CodeView {
     pub cursor: usize,
     /// Free-scroll offset on top of the centered position (mouse wheel);
     /// reset by any cursor motion, re-clamped by the renderer (only it
-    /// knows wrapped line heights).
+    /// knows wrapped line heights). It counts the rows of the renderer
+    /// that wrote it: view lines inline, split rows side by side.
     pub view_offset: isize,
+    /// Did the side-by-side renderer write `view_offset`?
+    split_offset: bool,
     /// What the last render put on each visual row — long lines wrap, so
     /// screen rows and view lines don't map 1:1. The basis for
     /// translating mouse coordinates to text positions. One entry per
@@ -164,6 +167,7 @@ impl CodeView {
         CodeView {
             cursor: 0,
             view_offset: 0,
+            split_offset: false,
             row_map: Vec::new(),
             select_anchor: None,
             mouse_sel: None,
@@ -230,6 +234,17 @@ impl CodeView {
     /// normalizes the offset back — wrapped line heights live there.
     pub fn scroll_view(&mut self, delta: isize) {
         self.view_offset += delta;
+    }
+
+    /// Which renderer draws the diff next. The pane can change renderer
+    /// with no key pressed — a resize or the tree taking columns moves
+    /// it across the width two halves need — and an offset counted in
+    /// the other one's rows would scroll to an unrelated place.
+    pub fn drawing_split(&mut self, split: bool) {
+        if self.split_offset != split {
+            self.split_offset = split;
+            self.view_offset = 0;
+        }
     }
 
     /// Place the cursor on the middle line of the viewport — or of the
@@ -397,6 +412,22 @@ mod tests {
         ];
         code.click_cursor(17, 100);
         assert_eq!(code.take_pending_top(), Some(15));
+    }
+
+    #[test]
+    fn the_wheel_offset_does_not_outlive_the_renderer_that_counted_it() {
+        let mut code = CodeView::new();
+        code.view_offset = 30;
+        // The inline renderer drew the last frame and draws this one.
+        code.drawing_split(false);
+        assert_eq!(code.view_offset, 30);
+        code.drawing_split(true);
+        assert_eq!(code.view_offset, 0);
+        code.view_offset = 12;
+        code.drawing_split(true);
+        assert_eq!(code.view_offset, 12);
+        code.drawing_split(false);
+        assert_eq!(code.view_offset, 0);
     }
 
     #[test]
