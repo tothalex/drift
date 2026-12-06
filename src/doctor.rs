@@ -42,6 +42,7 @@ pub fn run() -> Result<()> {
                 .clone()
                 .unwrap_or_else(|| "glab".to_string()),
             "cmux" => connect::cmux_cli_path(),
+            "rex" => connect::rex_cli_path(),
             other => other.to_string(),
         };
         let mut line = tool_line(tool, &program, *floor);
