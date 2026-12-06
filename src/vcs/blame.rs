@@ -375,6 +375,21 @@ mod tests {
     }
 
     #[test]
+    fn a_line_between_two_hunks_shifts_by_the_hunks_above_it_only() {
+        // The first hunk inserts a line after old line 2; the second
+        // removes old line 12.
+        let diff = diff(vec![
+            vec![context(2, 2), added(3), context(3, 4)],
+            vec![context(11, 12), removed(12), context(13, 13)],
+        ]);
+        // Between them the insertion counts and the removal does not.
+        assert_eq!(unchanged_line(&diff, 8), Some(7));
+        assert_eq!(old_line(&diff, 8), Some(7));
+        // Below both they cancel.
+        assert_eq!(unchanged_line(&diff, 20), Some(20));
+    }
+
+    #[test]
     fn a_changed_line_pairs_with_the_removed_run_clamped() {
         let diff = two_hunks();
         assert_eq!(old_line(&diff, 3), Some(3));
