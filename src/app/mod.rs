@@ -3639,6 +3639,35 @@ mod tests {
     }
 
     #[test]
+    fn split_needs_the_layout_a_view_with_rows_and_a_wide_pane() {
+        let mut app = two_branch_app();
+        app.layout.code_area.width = 120;
+        app.toggle_split();
+        // No file shown: nothing to lay side by side.
+        assert_eq!(app.split_halves(), None);
+        let path = PathBuf::from("src/lib.rs");
+        app.files = vec![ChangedFile {
+            status: crate::vcs::model::FileStatus::Modified,
+            path: path.clone(),
+            old_path: None,
+        }];
+        app.current = Some(0);
+        let view = FileView::Sections {
+            sections: Vec::new(),
+            scope_max: 0,
+            diffstat: (0, 0),
+        };
+        app.cache.insert_if_absent(path, view);
+        assert!(app.split_halves().is_some());
+        assert_eq!(app.split_halves(), code_halves(120));
+        app.layout.code_area.width = 60;
+        assert_eq!(app.split_halves(), None);
+        app.layout.code_area.width = 120;
+        app.toggle_split();
+        assert_eq!(app.split_halves(), None);
+    }
+
+    #[test]
     fn split_on_a_narrow_pane_says_why_it_reads_inline() {
         let mut app = two_branch_app();
         app.layout.code_area.width = 50;
