@@ -68,7 +68,7 @@ pub fn draw_history(frame: &mut Frame, app: &App, history: &HistoryPicker) {
         width,
         height,
     };
-    let lines = history_lines(app, history, width);
+    let lines = history_lines(app, history, width, height);
     let background = Style::default().bg(app.theme.panel_bg);
     frame.render_widget(Clear, panel);
     frame.render_widget(Block::new().style(background), panel);
@@ -93,7 +93,12 @@ pub fn draw_history(frame: &mut Frame, app: &App, history: &HistoryPicker) {
 
 /// The panel's caption and its commit rows, windowed around the cursor
 /// like the flat pickers.
-fn history_lines(app: &App, history: &HistoryPicker, width: u16) -> Vec<Line<'static>> {
+fn history_lines(
+    app: &App,
+    history: &HistoryPicker,
+    width: u16,
+    height: u16,
+) -> Vec<Line<'static>> {
     let theme = &app.theme;
     let muted = Style::default().fg(theme.muted);
     let title = format!("history of {}", history.title);
@@ -106,11 +111,7 @@ fn history_lines(app: &App, history: &HistoryPicker, width: u16) -> Vec<Line<'st
             muted,
         )));
     }
-    let rows = history.steps.len().min(LIST_ROWS);
-    let offset = history
-        .cursor
-        .saturating_sub(rows / 2)
-        .min(history.steps.len().saturating_sub(rows));
+    let (offset, rows) = list_window(history.steps.len(), history.cursor, height);
     let now = now();
     let room = width.saturating_sub(MARGIN + 1) as usize;
     for (index, step) in history.steps.iter().enumerate().skip(offset).take(rows) {
@@ -123,4 +124,33 @@ fn history_lines(app: &App, history: &HistoryPicker, width: u16) -> Vec<Line<'st
         lines.push(line);
     }
     lines
+}
+
+/// Which of `len` commits the list shows — the first one and how many —
+/// around `cursor`, in a panel `height` rows tall. The caption and the
+/// gap above the message come out of the height, so the cursor's row
+/// is never below the screen.
+fn list_window(len: usize, cursor: usize, height: u16) -> (usize, usize) {
+    let rows = len
+        .min(LIST_ROWS)
+        .min(usize::from(height.saturating_sub(2)));
+    let offset = cursor
+        .saturating_sub(rows / 2)
+        .min(len.saturating_sub(rows));
+    (offset, rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_history_list_keeps_its_cursor_inside_a_short_panel() {
+        // Eight rows of panel: the caption, six commits, the gap.
+        assert_eq!(list_window(20, 0, 8), (0, 6));
+        assert_eq!(list_window(20, 19, 8), (14, 6));
+        // Room to spare changes nothing.
+        assert_eq!(list_window(20, 19, 40), (10, LIST_ROWS));
+        assert_eq!(list_window(3, 1, 40), (0, 3));
+    }
 }
