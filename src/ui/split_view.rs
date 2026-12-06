@@ -8,6 +8,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
+use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
 use crate::app::code_view::RowEntry;
@@ -185,19 +186,34 @@ fn join_halves(
 /// halves share a `Line`, so the row's own style (cursorline, selection)
 /// is folded into its spans and its padding rather than left on the
 /// line, where it would cross the divider.
+///
+/// The width is what the terminal widget draws, which is not always
+/// what `wrap_line` counted: control chars are never drawn, and a
+/// cluster is as wide as its whole (an emoji with a variation selector
+/// takes two cells). Padding by any other count would move the divider
+/// on that row, so the row is measured cluster by cluster and clipped
+/// where it would cross into the other half.
 fn fit(row: Option<Line<'static>>, cells: u16) -> Vec<Span<'static>> {
     let cells = cells as usize;
     let Some(row) = row else {
         return vec![Span::raw(" ".repeat(cells))];
     };
-    let pad = cells.saturating_sub(row.width());
     let style = row.style;
-    let mut spans: Vec<Span<'static>> = row
-        .spans
-        .into_iter()
-        .map(|span| Span::styled(span.content, style.patch(span.style)))
-        .collect();
-    spans.push(Span::styled(" ".repeat(pad), style));
+    let mut used = 0;
+    let mut spans = Vec::with_capacity(row.spans.len() + 1);
+    for span in &row.spans {
+        let mut drawn = String::new();
+        for cluster in span.styled_graphemes(Style::default()) {
+            let wide = cluster.symbol.width();
+            if used + wide > cells {
+                break;
+            }
+            drawn.push_str(cluster.symbol);
+            used += wide;
+        }
+        spans.push(Span::styled(drawn, style.patch(span.style)));
+    }
+    spans.push(Span::styled(" ".repeat(cells - used), style));
     spans
 }
 
@@ -314,6 +330,34 @@ mod tests {
         for (line, _) in &rows {
             assert_eq!(line.width(), 17);
         }
+    }
+
+    #[test]
+    fn a_char_the_pane_never_draws_takes_no_cell_of_its_half() {
+        let rows = join_halves(
+            half(1, &[("a\u{c}b", 0)]),
+            half(2, &[("new", 0)]),
+            HALVES,
+            Style::default(),
+        );
+        assert_eq!(texts(&rows), vec!["ab      │new     "]);
+    }
+
+    #[test]
+    fn a_row_drawn_wider_than_its_half_is_clipped_at_the_divider() {
+        // Each sign draws two cells wide but wraps as one, so a wrapped
+        // row can hold more than its half shows.
+        let rows = join_halves(
+            half(1, &[("⚠\u{fe0f}⚠\u{fe0f}⚠\u{fe0f}⚠\u{fe0f}⚠\u{fe0f}", 0)]),
+            half(2, &[("abc日本語", 0)]),
+            HALVES,
+            Style::default(),
+        );
+        // A wide char that would straddle the edge leaves its cell blank.
+        assert_eq!(
+            texts(&rows),
+            vec!["⚠\u{fe0f}⚠\u{fe0f}⚠\u{fe0f}⚠\u{fe0f}│abc日本 "]
+        );
     }
 
     #[test]
