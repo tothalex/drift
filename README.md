@@ -110,6 +110,16 @@ base branch, kept live as you edit:
 - Long lines wrap at the pane edge (vim-style, hanging behind the
   gutter) instead of clipping. Wrapping is display-only: motions,
   visual mode, yanks and send-to-agent all stay on real lines.
+- `|` lays the same diff out side by side: the old side on the left,
+  the new on the right, a change's removed and added lines facing each
+  other and each half wrapping on its own. Folds and review threads
+  span both halves. Only the layout changes — the cursor still walks
+  the rows in order (down a change's removed lines, then down its
+  added ones), and search, visual mode, yanks, comments and the mouse
+  work as they do inline. A code pane narrower than 61 columns keeps
+  the inline layout, and `|` again switches back.
+  `[diff] layout = "split"` starts there instead (see
+  [Configuration](#configuration)).
 - Comment-only lines render as prose with `TODO`/`FIXME` tags accented;
   unchanged comment blocks can be folded to a one-line summary.
 - Two-pane focus: `h` aims the cursor keys at the file tree, `l` at the
