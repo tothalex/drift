@@ -43,7 +43,6 @@ use crate::keymap::{Action, Keymap};
 use crate::processor::view::{FileView, FlatLine, ViewLine, char_to_byte};
 use crate::theme::Theme;
 use crate::tree::{FileTree, Layout};
-use crate::ui::CODE_GUTTER;
 use crate::vcs::model::{
     ChangedFile, CommitDetail, CommitInfo, Comparison, FileDiff, LineKind, RevisionId, Scope,
     WorktreeStats,
@@ -3366,10 +3365,7 @@ impl App {
     fn position_to_text(&self, position: Position) -> TextPos {
         let area = self.layout.code_area;
         let row = position.y.saturating_sub(area.y) as usize;
-        let map = &self.code.row_map;
-        let (line, start) = map.get(row).or(map.last()).copied().unwrap_or((0, 0));
-        let ch = start.saturating_sub(CODE_GUTTER as usize)
-            + position.x.saturating_sub(area.x + CODE_GUTTER) as usize;
+        let (line, ch) = self.code.text_at(row, position.x.saturating_sub(area.x));
         (line.min(self.view_len().saturating_sub(1)), ch)
     }
 

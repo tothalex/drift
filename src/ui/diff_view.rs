@@ -8,6 +8,7 @@ use ratatui::widgets::Paragraph;
 
 use std::path::Path;
 
+use crate::app::code_view::RowEntry;
 use crate::app::{ActionSpot, App, Pane};
 use crate::lang::lang_name;
 use crate::processor::comments;
@@ -90,12 +91,11 @@ pub fn draw(frame: &mut Frame, app: &mut App, header: Rect, content: Rect) {
     // rows/row_map are per visual row; row_map records (view line, chars
     // of it consumed before the row) for mouse translation. `offset` is
     // view_offset re-clamped to the content.
-    let (rows, row_map, offset): (Vec<Line>, Vec<(usize, usize)>, isize) = match app.current_view()
-    {
+    let (rows, row_map, offset): (Vec<Line>, Vec<RowEntry>, isize) = match app.current_view() {
         None => (Vec::new(), Vec::new(), 0),
         Some(FileView::Binary) => (
             vec![style_row(0, Line::styled(" binary file changed", dim))],
-            vec![(0, 0)],
+            vec![RowEntry::Full((0, 0))],
             0,
         ),
         Some(FileView::TooLarge) => (
@@ -103,7 +103,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, header: Rect, content: Rect) {
                 0,
                 Line::styled(" diff too large to show — the forge left it out", dim),
             )],
-            vec![(0, 0)],
+            vec![RowEntry::Full((0, 0))],
             0,
         ),
         Some(FileView::Unchanged) => (
@@ -111,7 +111,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, header: Rect, content: Rect) {
                 0,
                 Line::styled(" no content changes (rename or mode change)", dim),
             )],
-            vec![(0, 0)],
+            vec![RowEntry::Full((0, 0))],
             0,
         ),
         Some(view @ FileView::Sections { .. }) => {
@@ -216,7 +216,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, header: Rect, content: Rect) {
                         break;
                     }
                     rows.push(style_row(index, row));
-                    map.push((index, start));
+                    map.push(RowEntry::Full((index, start)));
                 }
                 index += 1;
             }
@@ -229,7 +229,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, header: Rect, content: Rect) {
                     .enumerate()
                 {
                     rows.insert(at, style_row(top, row));
-                    map.insert(at, (top, start));
+                    map.insert(at, RowEntry::Full((top, start)));
                 }
             }
             // A bottom-anchored pull may overshoot; the pulled-in line
