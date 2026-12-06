@@ -978,6 +978,7 @@ impl App {
                     self.focus = Pane::Code;
                 }
             }
+            Action::ToggleSplit => self.toggle_split(),
             Action::CheckFile => self.toggle_check()?,
             Action::UncheckLast => self.uncheck_last()?,
             Action::Visual => self.code.toggle_visual(),
@@ -2814,6 +2815,16 @@ impl App {
         self.sync_current()
     }
 
+    /// `|`: flip the code pane between the inline diff and the
+    /// side-by-side one. Only the layout changes — the rows, the cursor
+    /// and every selection stay. The wheel offset is dropped: it counts
+    /// flat rows in one layout and visual rows in the other.
+    fn toggle_split(&mut self) {
+        self.diff_layout = self.diff_layout.other();
+        self.code.view_offset = 0;
+        self.notice = Some(format!("diff: {}", self.diff_layout.name()));
+    }
+
     /// Mark the list's generated files: the repository's attributes
     /// first, built-in lockfile and codegen names for the rest.
     fn classify_generated(&mut self) {
@@ -3607,6 +3618,24 @@ mod tests {
         let root = app.canonical_root();
         app.switch_worktree(&root, None).unwrap();
         assert!(app.review.contains(Path::new("src/live.rs")));
+    }
+
+    #[test]
+    fn toggling_the_diff_layout_keeps_the_cursor_row() {
+        let mut app = two_branch_app();
+        app.layout.code_area.width = 120;
+        app.code.cursor = 7;
+        app.code.view_offset = 5;
+        app.toggle_split();
+        assert_eq!(app.diff_layout, DiffLayout::Split);
+        // Render-only: the cursor stays on its flat row. The wheel
+        // offset counts different rows in the two layouts, so it goes.
+        assert_eq!(app.code.cursor, 7);
+        assert_eq!(app.code.view_offset, 0);
+        assert_eq!(app.notice.as_deref(), Some("diff: split"));
+        app.toggle_split();
+        assert_eq!(app.diff_layout, DiffLayout::Inline);
+        assert_eq!(app.notice.as_deref(), Some("diff: inline"));
     }
 
     fn parts(command: &std::process::Command) -> (String, Vec<String>) {

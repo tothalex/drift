@@ -77,6 +77,24 @@ pub enum DiffLayout {
     Split,
 }
 
+impl DiffLayout {
+    /// The layout `|` flips to.
+    pub fn other(self) -> DiffLayout {
+        match self {
+            DiffLayout::Inline => DiffLayout::Split,
+            DiffLayout::Split => DiffLayout::Inline,
+        }
+    }
+
+    /// The name of this layout in notices.
+    pub fn name(self) -> &'static str {
+        match self {
+            DiffLayout::Inline => "inline",
+            DiffLayout::Split => "split",
+        }
+    }
+}
+
 pub struct CodeView {
     /// Cursor line within the view's flattened lines; the viewport keeps
     /// it centered.
@@ -321,5 +339,14 @@ mod tests {
         }];
         code.click_cursor(20, 100);
         assert_eq!(code.take_pending_top(), Some(14));
+    }
+
+    #[test]
+    fn the_diff_layout_flips_and_names_itself() {
+        assert_eq!(DiffLayout::default(), DiffLayout::Inline);
+        assert_eq!(DiffLayout::Inline.other(), DiffLayout::Split);
+        assert_eq!(DiffLayout::Split.other(), DiffLayout::Inline);
+        assert_eq!(DiffLayout::Inline.name(), "inline");
+        assert_eq!(DiffLayout::Split.name(), "split");
     }
 }
