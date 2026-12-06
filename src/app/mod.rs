@@ -51,7 +51,7 @@ use crate::vcs::model::{
 };
 use crate::vcs::{self, Vcs};
 
-use blame::BlameState;
+use blame::{BlameState, Readout};
 use code_view::{CodeView, TextPos};
 use compose::{Compose, ComposeKind};
 use panes::PaneLayout;
@@ -388,6 +388,18 @@ impl App {
         self.picker.as_ref()
     }
 
+    /// What the code pane's header says about the line under the
+    /// cursor. Local reviews only: a pull request's sides are the
+    /// forge's, not this repository's history.
+    pub fn blame_readout(&self) -> Readout<'_> {
+        match self.current_file() {
+            Some(file) if self.pr.is_none() => {
+                blame::readout(&self.blame, &self.cmp, file, self.line_at_cursor())
+            }
+            _ => Readout::Hidden,
+        }
+    }
+
     /// The open peek, if any.
     pub fn peek(&self) -> Option<&Peek> {
         self.peek.as_ref()
@@ -671,6 +683,7 @@ impl App {
         }
         while !self.quit {
             self.update_lang_prompt();
+            self.ensure_blame();
             terminal.draw(|frame| crate::ui::draw(frame, self))?;
             let result = match self.events_rx.recv()? {
                 AppEvent::Input(Event::Key(key)) if key.kind == KeyEventKind::Press => {
@@ -948,6 +961,10 @@ impl App {
             Action::ScopeWiden => self.adjust_scope(count)?,
             Action::ScopeNarrow => self.adjust_scope(-count)?,
             Action::Peek => self.open_peek(),
+            Action::Blame if self.pr.is_some() => {
+                self.notice = Some("blame reads local history — not a pull request's".to_string());
+            }
+            Action::Blame => self.toggle_blame(),
             Action::Search => {
                 self.search_query_mut().clear();
                 self.search_input = true;
@@ -1652,6 +1669,39 @@ impl App {
             .position(|(scope, _)| *scope == self.cmp.scope)
             .unwrap_or(0);
         self.picker = Some(Picker::Scope(ScopePicker { entries, cursor }));
+    }
+
+    // --- blame ---
+
+    /// `i`: show or hide the blame readout in the code pane's header.
+    fn toggle_blame(&mut self) {
+        self.blame.on = !self.blame.on;
+        let state = if self.blame.on { "on" } else { "off" };
+        self.notice = Some(format!("blame: {state}"));
+    }
+
+    /// Start blaming the shown file when the readout wants it. Runs
+    /// before every draw, so the readout follows navigation and edits
+    /// by itself; nothing is computed while it is off.
+    fn ensure_blame(&mut self) {
+        if !self.blame.on || self.pr.is_some() {
+            return;
+        }
+        let Some(file) = self.current.and_then(|index| self.files.get(index)) else {
+            return;
+        };
+        if !blame::has_history(file) || self.virtual_name(file).is_some() {
+            return;
+        }
+        if let Some(epoch) = self.blame.begin(&file.path) {
+            blame::spawn_blame(
+                self.events_tx.clone(),
+                self.vcs.root().to_path_buf(),
+                self.cmp.clone(),
+                file.clone(),
+                epoch,
+            );
+        }
     }
 
     // --- pull-request integration ---
