@@ -10,6 +10,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 
 use crate::app::BoardAxis;
+use crate::app::code_view::DiffLayout;
 use crate::connect::{AgentConfig, Backend, TEMPLATE_DEFAULT};
 use crate::forge::ForgeConfig;
 use crate::keymap::{KEY_DEFAULTS, Keymap};
@@ -55,6 +56,9 @@ struct ConfigFile {
     /// The file tree's layout; see [`TreeSection`].
     #[serde(default)]
     tree: TreeSection,
+    /// The code pane's layout; see [`DiffSection`].
+    #[serde(default)]
+    diff: DiffSection,
     /// The picker overlays' size ceiling; see [`PickerSection`].
     #[serde(default)]
     picker: PickerSection,
@@ -195,6 +199,27 @@ impl TreeSection {
     }
 }
 
+/// The `[diff]` section: how the code pane lays a diff out.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiffSection {
+    /// "inline" | "split" — the layout drift starts in. `|` flips
+    /// between them either way.
+    #[serde(default)]
+    layout: Option<String>,
+}
+
+impl DiffSection {
+    fn into_config(self) -> Result<DiffLayout> {
+        match self.layout.as_deref() {
+            None => Ok(DiffLayout::default()),
+            Some(name) => DiffLayout::parse(name).ok_or_else(|| {
+                anyhow!("diff.layout must be \"inline\" or \"split\"; not '{name}'")
+            }),
+        }
+    }
+}
+
 /// The `[picker]` section: how much of the terminal a picker panel may
 /// cover.
 #[derive(Debug, Default, Deserialize)]
@@ -309,6 +334,8 @@ pub struct Config {
     pub board_first: BoardAxis,
     /// The file tree's starting layout.
     pub tree_layout: Layout,
+    /// The code pane's starting layout.
+    pub diff_layout: DiffLayout,
     /// How much of the terminal a picker panel may cover.
     pub picker: PickerSize,
     pub keymap: Keymap,
@@ -378,6 +405,10 @@ pub(crate) fn load_at(path: &Path) -> Result<Config> {
         .tree
         .into_config()
         .with_context(|| format!("invalid [tree] in {}", path.display()))?;
+    let diff_layout = file
+        .diff
+        .into_config()
+        .with_context(|| format!("invalid [diff] in {}", path.display()))?;
     Ok(Config {
         base: file.base,
         editor: file.editor.unwrap_or_else(|| EDITOR_DEFAULT.to_string()),
@@ -388,6 +419,7 @@ pub(crate) fn load_at(path: &Path) -> Result<Config> {
         update: file.update.into_config(),
         board_first,
         tree_layout,
+        diff_layout,
         picker,
         keymap,
         theme,
@@ -499,6 +531,13 @@ pub fn default_toml() -> String {
          # f flips between the two; this is the one drift starts in.\n\
          # [tree]\n\
          # layout = \"groups\"        # or \"directories\"\n\n\
+         # The code pane shows a diff inline — removed lines above the\n\
+         # added ones — or side by side, the old side on the left and\n\
+         # the new on the right. | flips between the two; this is the\n\
+         # one drift starts in. A code pane narrower than 61 columns\n\
+         # reads inline either way.\n\
+         # [diff]\n\
+         # layout = \"inline\"        # or \"split\"\n\n\
          # The most of the terminal a picker panel may cover — the\n\
          # review board and the lists it chains into (base branch,\n\
          # pull requests, agent targets). Panels are sized by what\n\
@@ -587,6 +626,25 @@ mod tests {
         );
         let err = parse("[tree]\nlayout = \"flat\"").unwrap_err().to_string();
         assert!(err.contains("groups") && err.contains("'flat'"), "{err}");
+    }
+
+    #[test]
+    fn diff_layout_names_a_layout_or_errors() {
+        let parse = |toml: &str| {
+            toml::from_str::<ConfigFile>(toml)
+                .unwrap()
+                .diff
+                .into_config()
+        };
+        assert_eq!(parse("").unwrap(), DiffLayout::Inline);
+        assert_eq!(
+            parse("[diff]\nlayout = \"split\"").unwrap(),
+            DiffLayout::Split
+        );
+        let err = parse("[diff]\nlayout = \"unified\"")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("inline") && err.contains("'unified'"), "{err}");
     }
 
     #[test]

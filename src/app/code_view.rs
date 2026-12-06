@@ -87,12 +87,20 @@ impl DiffLayout {
         }
     }
 
-    /// The name of this layout in notices.
+    /// The `[diff] layout` config value naming this layout, and its
+    /// name in notices.
     pub fn name(self) -> &'static str {
         match self {
             DiffLayout::Inline => "inline",
             DiffLayout::Split => "split",
         }
+    }
+
+    /// Parse the config value; `None` for anything else.
+    pub fn parse(name: &str) -> Option<DiffLayout> {
+        [DiffLayout::Inline, DiffLayout::Split]
+            .into_iter()
+            .find(|layout| layout.name() == name)
     }
 
     /// What `|` reports: the layout now on, and — when that is split but

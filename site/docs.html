@@ -197,6 +197,7 @@
     <a class="sub" href="#config-agent">[agent]</a>
     <a class="sub" href="#config-board">[board]</a>
     <a class="sub" href="#config-tree">[tree]</a>
+    <a class="sub" href="#config-diff">[diff]</a>
     <a class="sub" href="#config-picker">[picker]</a>
     <a class="sub" href="#config-update">[update]</a>
     <a href="#languages">Language plugins</a>
@@ -452,6 +453,18 @@
         language, and a changeset of a single kind keeps the plain tree.
         <kbd>f</kbd> flips to the plain directory tree and back
         at any time; this setting only picks the one you start in.</p>
+      </section>
+
+      <section id="config-diff">
+        <h3><code>[diff]</code> — the code pane's layout</h3>
+        <pre><span class="tbl">[diff]</span>
+<span class="c"># layout = "inline"    # or "split" — the layout drift starts in</span></pre>
+        <p>The code pane shows a diff <b>inline</b>, removed lines above
+        the added ones, or <b>split</b>: the old side on the left and the
+        new side on the right, a change's lines facing each other.
+        <kbd>|</kbd> flips between the two at any time; this setting only
+        picks the one you start in. A code pane narrower than 61 columns
+        reads inline either way.</p>
       </section>
 
       <section id="config-picker">

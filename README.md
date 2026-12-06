@@ -468,6 +468,14 @@ To start in directories:
 layout = "directories"   # or "groups", the default
 ```
 
+The code pane starts with the inline diff; `|` flips to the
+side-by-side layout and back. To start side by side:
+
+```toml
+[diff]
+layout = "split"   # or "inline", the default
+```
+
 Picker panels — the review board and the lists it chains into — are
 sized by what they hold, up to a share of the terminal:
 

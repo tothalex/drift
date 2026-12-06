@@ -353,7 +353,7 @@ impl App {
             picker_search_input: false,
             checks_by_target: HashMap::new(),
             tree_layout: config.tree_layout,
-            diff_layout: DiffLayout::default(),
+            diff_layout: config.diff_layout,
             generated: HashSet::new(),
             quit: false,
         };
