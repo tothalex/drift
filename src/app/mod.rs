@@ -3228,7 +3228,7 @@ impl App {
         };
         let Some(bridge) = connect::detect(&self.agent_config) else {
             self.notice = Some(
-                "no agent connector — run drift inside herdr, tmux or cmux (or set [agent] backend)"
+                "no agent connector — run drift inside herdr, tmux, cmux or rex (or set [agent] backend)"
                     .to_string(),
             );
             return;

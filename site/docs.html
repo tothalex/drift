@@ -260,7 +260,7 @@
         <tr><td>--init-config</td><td>Write the fully documented default config to <code>~/.config/drift/config.toml</code> and exit.</td></tr>
         <tr><td>lang &lt;command&gt;</td><td>Manage <a href="#languages">language plugins</a>: <code>install</code>, <code>build</code>, <code>list</code>, <code>remove</code>.</td></tr>
         <tr><td>update [--check]</td><td>Update drift to the latest release, or just report one with <code>--check</code>. Needs <code>curl</code> and <code>tar</code>.</td></tr>
-        <tr><td>doctor</td><td>Check the external CLIs drift drives (<code>gh</code>, <code>glab</code>, <code>herdr</code>, <code>tmux</code>, <code>cmux</code>): versions, required minimums, auth, and what the current directory resolves to. Paste the output into bug reports.</td></tr>
+        <tr><td>doctor</td><td>Check the external CLIs drift drives (<code>gh</code>, <code>glab</code>, <code>herdr</code>, <code>tmux</code>, <code>cmux</code>, <code>rex</code>): versions, required minimums, auth, and what the current directory resolves to. Paste the output into bug reports.</td></tr>
         <tr><td>-V, --version</td><td>Print the version.</td></tr>
       </table>
       <p>The comparison point is <code>git merge-base &lt;base&gt; HEAD</code>,
@@ -414,7 +414,7 @@
       <section id="config-agent">
         <h3><code>[agent]</code> — send code to an AI session</h3>
         <pre><span class="tbl">[agent]</span>
-<span class="c"># backend = "auto"     # auto | herdr | tmux | cmux | off — naming one</span>
+<span class="c"># backend = "auto"     # auto | herdr | tmux | cmux | rex | off — naming one</span>
 <span class="c">#                      # forces it from outside that session too</span>
 <span class="c"># target = "claude"    # pin an agent name or pane id; empty = auto-pick</span>
 <span class="c"># submit = true        # false: stage the prompt without pressing enter</span>
@@ -593,13 +593,16 @@
       style — <code>-</code> old lines, <code>+</code> new lines.</p>
       <p>This works through <a href="https://herdr.dev">herdr</a>, a
       terminal workspace manager for AI coding agents — or through plain
-      tmux, or <a href="https://cmux.com">cmux</a>. In herdr, drift finds
-      every agent pane automatically, with its live idle/working state;
-      in tmux and cmux, agent panes are recognized by their running
-      process (claude, codex, aider, …) with the same closest-first
-      targeting, minus the idle/working state. Auto-detection takes the
-      innermost session drift runs inside — herdr or tmux ahead of the
-      cmux surface holding them — and naming a backend
+      tmux, <a href="https://cmux.com">cmux</a>, or
+      <a href="https://www.superlogical.com/rex">Rex</a>. In herdr, drift
+      finds every agent pane automatically, with its live idle/working
+      state; in tmux, cmux and Rex, agent panes are recognized by their
+      running process (claude, codex, aider, …) with the same
+      closest-first targeting. tmux and cmux cannot say whether an agent
+      is idle or working; Rex can, for agents that report their state to
+      it — Claude Code does. Auto-detection takes the innermost session
+      drift runs inside — herdr or tmux ahead of the cmux surface or Rex
+      terminal holding them — and naming a backend
       (<code>backend = "tmux"</code>) forces it from any terminal, except
       cmux, whose socket answers only its own surfaces unless you widen
       its <code>socketControlMode</code> setting.</p>

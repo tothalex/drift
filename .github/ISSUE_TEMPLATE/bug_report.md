@@ -15,8 +15,8 @@ labels: bug
 ## `drift doctor` output
 
 <!-- Run `drift doctor` in the repository where it happened and paste
-     everything below — it carries the drift, gh/glab, herdr, tmux and
-     cmux versions a compatibility bug needs. -->
+     everything below — it carries the drift, gh/glab, herdr, tmux,
+     cmux and rex versions a compatibility bug needs. -->
 
 ```text
 
