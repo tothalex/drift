@@ -15,9 +15,10 @@ use gix::status::index_worktree::Item;
 use gix::status::index_worktree::iter::Summary;
 use imara_diff::{Algorithm, Diff, InternedInput};
 
+use crate::vcs::blame::{self, NewSide};
 use crate::vcs::model::{
-    BranchInfo, ChangedFile, CommitDetail, CommitInfo, Comparison, DiffLine, FileDiff, FileStatus,
-    Hunk, LineKind, RevisionId, Scope, WorktreeInfo,
+    Blame, BlameCommit, BranchInfo, ChangedFile, CommitDetail, CommitInfo, Comparison, DiffLine,
+    FileDiff, FileStatus, Hunk, LineKind, Origin, RevisionId, Scope, WorktreeInfo,
 };
 use crate::vcs::{Vcs, VcsError};
 
@@ -138,11 +139,169 @@ impl GixVcs {
             return None;
         }
         let old_path = file.old_path.as_deref().unwrap_or(&file.path);
+        self.blob_at(&self.old_rev(cmp)?, old_path)
+    }
+
+    /// The revision the old side of the scoped comparison is read at.
+    fn old_rev(&self, cmp: &Comparison) -> Option<RevisionId> {
         match &cmp.scope {
-            Scope::Commit(rev) => self.blob_at(&self.first_parent(rev)?, old_path),
-            Scope::Uncommitted => self.blob_at(&self.work_rev(cmp).ok()?, old_path),
-            _ => self.blob_at(&cmp.ancestor, old_path),
+            Scope::Commit(rev) => self.first_parent(rev),
+            Scope::Uncommitted => self.work_rev(cmp).ok(),
+            _ => Some(cmp.ancestor.clone()),
         }
+    }
+
+    /// The revision blame reads the new side of the scoped comparison
+    /// at: the commit itself under a commit scope, else the tip of the
+    /// work side — which the working tree, when it is the new side,
+    /// lies on top of.
+    fn new_rev(&self, cmp: &Comparison) -> Option<RevisionId> {
+        match &cmp.scope {
+            Scope::Commit(rev) => Some(rev.clone()),
+            _ => self.work_rev(cmp).ok(),
+        }
+    }
+
+    /// Whether `.gitattributes` unsets `diff` for `path` (`-diff`, or
+    /// the `binary` macro).
+    fn diff_unset(&self, path: &Path) -> bool {
+        let Ok(index) = self.repo.index_or_empty() else {
+            return false;
+        };
+        let Ok(mut stack) = self.repo.attributes_only(
+            &index,
+            gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
+        ) else {
+            return false;
+        };
+        let mut outcome = stack.selected_attribute_matches(["diff"]);
+        let Ok(platform) = stack.at_path(path, None) else {
+            return false;
+        };
+        platform.matching_attributes(&mut outcome);
+        outcome
+            .iter_selected()
+            .next()
+            .is_some_and(|found| found.assignment.state.is_unset())
+    }
+
+    /// Blame `path` as of `rev` — the whole file, or only the given
+    /// 1-based lines, which ends the walk at the last commit that wrote
+    /// one of them. Renames are followed, as `git blame` does. `None`
+    /// for what gix will not diff as text — binary content, a path with
+    /// `diff` unset: it then loses track of the lines instead of
+    /// refusing.
+    fn blame_at(
+        &self,
+        rev: &RevisionId,
+        path: &Path,
+        lines: Option<&[u32]>,
+    ) -> Option<gix::blame::Outcome> {
+        if self.diff_unset(path) || is_binary(self.blob_at(rev, path).as_deref()) {
+            return None;
+        }
+        let id = gix::ObjectId::from_hex(rev.0.as_bytes()).ok()?;
+        let ranges = match lines {
+            // No lines would read as the whole file.
+            Some([]) => return None,
+            Some(lines) => {
+                let lines = lines.iter().map(|&line| line..=line).collect();
+                gix::blame::BlameRanges::from_one_based_inclusive_ranges(lines).ok()?
+            }
+            None => gix::blame::BlameRanges::default(),
+        };
+        let options = gix::repository::blame_file::Options {
+            ranges,
+            rewrites: Some(gix::diff::Rewrites::default()),
+            ..Default::default()
+        };
+        self.repo
+            .blame_file(gix::path::into_bstr(path).as_ref(), id, options)
+            .ok()
+    }
+
+    /// The origins of `path`'s lines as of `rev`, first line first —
+    /// of every line, or of `lines` alone with the rest unknown. The
+    /// commits they name are added to `commits`. Empty when the file
+    /// cannot be blamed there.
+    fn origins(
+        &self,
+        rev: &RevisionId,
+        path: &Path,
+        lines: Option<&[u32]>,
+        commits: &mut Vec<BlameCommit>,
+    ) -> Vec<Origin> {
+        let Some(outcome) = self.blame_at(rev, path, lines) else {
+            return Vec::new();
+        };
+        let mut lines = Vec::new();
+        for entry in &outcome.entries {
+            let id = RevisionId(entry.commit_id.to_string());
+            let known = commits.iter().position(|commit| commit.id == id);
+            let index = known.or_else(|| {
+                commits.push(blame_commit(&self.find_commit(&id).ok()?)?);
+                Some(commits.len() - 1)
+            });
+            let origin = index.map_or(Origin::Unknown, |index| Origin::Commit(index as u32));
+            // A line no entry covers stays unknown.
+            let range = entry.range_in_blamed_file();
+            if lines.len() < range.end {
+                lines.resize(range.end, Origin::Unknown);
+            }
+            lines[range].fill(origin);
+        }
+        lines
+    }
+
+    /// The origins of the new side's added rows — the only rows read
+    /// there. Their lines are the ones the work side wrote, so blaming
+    /// them alone ends at its commits instead of walking the whole
+    /// history a second time.
+    fn new_origins(
+        &self,
+        cmp: &Comparison,
+        file: &ChangedFile,
+        diff: &FileDiff,
+        commits: &mut Vec<BlameCommit>,
+    ) -> Vec<Origin> {
+        let side = blame::new_side(cmp, file);
+        let Some(rev) = self.new_rev(cmp) else {
+            return Vec::new();
+        };
+        let added = blame::added_lines(diff);
+        // Under `Scope::All` the base's `old_path` is not the tip's: a
+        // file renamed on the branch is at `path` there.
+        let path = &file.path;
+        match side {
+            NewSide::NotCommitted => Vec::new(),
+            NewSide::Committed => self.origins(&rev, path, Some(&added), commits),
+            NewSide::Worktree => {
+                let Some((uncommitted, len)) = self.uncommitted(&rev, path) else {
+                    return Vec::new();
+                };
+                let committed: Vec<u32> = added
+                    .iter()
+                    .filter_map(|&line| blame::unchanged_line(&uncommitted, line))
+                    .collect();
+                let tip = self.origins(&rev, path, Some(&committed), commits);
+                blame::through(&uncommitted, len, &tip)
+            }
+        }
+    }
+
+    /// The uncommitted diff of `path` — `tip`'s copy to the working
+    /// tree's — and how many lines the working tree's has. A path the
+    /// tip lacks diffs from nothing: every line is then added. `None`
+    /// when the working tree has no such text file.
+    fn uncommitted(&self, tip: &RevisionId, path: &Path) -> Option<(FileDiff, usize)> {
+        let new = std::fs::read(self.root.join(path)).ok()?;
+        let old = self.blob_at(tip, path).unwrap_or_default();
+        if is_binary(Some(&old)) || is_binary(Some(&new)) {
+            return None;
+        }
+        let new = String::from_utf8_lossy(&new);
+        let diff = compute_file_diff(&String::from_utf8_lossy(&old), &new);
+        Some((diff, new.lines().count()))
     }
 
     /// The file's content on the new side of the scoped comparison.
@@ -508,6 +667,21 @@ impl Vcs for GixVcs {
         Some(String::from_utf8_lossy(&blob).into_owned())
     }
 
+    fn blame(&self, cmp: &Comparison, file: &ChangedFile) -> Blame {
+        let mut blame = Blame::default();
+        // Rows are a text diff's: a binary file has no line to blame.
+        let Ok(diff @ FileDiff::Text { .. }) = self.file_diff(cmp, file) else {
+            return blame;
+        };
+        let has_old = !matches!(file.status, FileStatus::Added | FileStatus::Untracked);
+        if has_old && let Some(rev) = self.old_rev(cmp) {
+            let path = file.old_path.as_deref().unwrap_or(&file.path);
+            blame.old = self.origins(&rev, path, None, &mut blame.commits);
+        }
+        blame.new = self.new_origins(cmp, file, &diff, &mut blame.commits);
+        blame
+    }
+
     fn has_commit(&self, rev: &RevisionId) -> bool {
         self.find_commit(rev).is_ok()
     }
@@ -684,6 +858,21 @@ impl Vcs for GixVcs {
             message: commit.message_raw().ok()?.to_str_lossy().trim().to_string(),
         })
     }
+}
+
+/// A commit as blame names it. `None` when its author cannot be read.
+fn blame_commit(commit: &gix::Commit<'_>) -> Option<BlameCommit> {
+    let author = commit.author().ok()?;
+    Some(BlameCommit {
+        id: RevisionId(commit.id.to_string()),
+        short_id: commit.id().shorten_or_id().to_string(),
+        author: author.name.to_str_lossy().into_owned(),
+        time: author.time().map_or(0, |time| time.seconds),
+        summary: commit
+            .message()
+            .map(|message| message.summary().to_str_lossy().into_owned())
+            .unwrap_or_default(),
+    })
 }
 
 fn tool(err: impl std::fmt::Display) -> VcsError {

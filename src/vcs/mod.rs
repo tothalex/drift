@@ -10,8 +10,8 @@ pub mod unidiff;
 use std::path::{Path, PathBuf};
 
 use model::{
-    BranchInfo, ChangedFile, CommitDetail, CommitInfo, Comparison, FileDiff, RevisionId, Scope,
-    WorktreeInfo, WorktreeStats,
+    Blame, BranchInfo, ChangedFile, CommitDetail, CommitInfo, Comparison, FileDiff, RevisionId,
+    Scope, WorktreeInfo, WorktreeStats,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -77,6 +77,15 @@ pub trait Vcs {
     /// ancestor). Best-effort: `None` when it didn't exist there or can't
     /// be read — callers degrade gracefully.
     fn file_at_ancestor(&self, cmp: &Comparison, file: &ChangedFile) -> Option<String>;
+
+    /// Who last changed each line of the file, on both sides of its
+    /// diff. The new side is blamed as committed: where it is the
+    /// working tree, a line the uncommitted diff does not leave
+    /// unchanged is [`model::Origin::NotCommitted`]. Best-effort: a side
+    /// the provider cannot blame is empty.
+    fn blame(&self, _cmp: &Comparison, _file: &ChangedFile) -> Blame {
+        Blame::default()
+    }
 
     /// Whether the commit is in the local object store. Providers that
     /// can't tell answer yes, so nothing is offered to fetch it.
