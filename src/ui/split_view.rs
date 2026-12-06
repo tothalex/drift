@@ -26,8 +26,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, header: Rect, content: Rect, halve
     let height = content.height as usize;
     let width = content.width as usize;
     let gutter = CODE_GUTTER as usize;
-    app.code.take_pending_top();
-    let (lines, row_map) = {
+    let view_offset = app.code.view_offset;
+    let pending_top = app.code.take_pending_top();
+    let (lines, row_map, offset) = {
         let paint = RowPaint::new(app);
         let divider = Style::default().fg(paint.theme.muted);
         let flats: Vec<FlatLine> = app
@@ -69,9 +70,13 @@ pub fn draw(frame: &mut Frame, app: &mut App, header: Rect, content: Rect, halve
 
         // The inline view's window walk, counted in visual rows: about
         // half the pane above the cursor's row, easing off at both ends
-        // of the file so the pane stays full.
+        // of the file so the pane stays full. The wheel offset and the
+        // click pin count visual rows here.
         let cursor_row = row_of.get(paint.cursor).copied().unwrap_or(0);
-        let mut top = centered_top(|at| build(at).len(), cursor_row, height);
+        let centered = centered_top(|at| build(at).len(), cursor_row, height);
+        // The pin is a view line; its visual row is what stays on top.
+        let pinned = pending_top.and_then(|line| row_of.get(line).copied());
+        let mut top = scrolled_top(centered, view_offset, pinned, rows.len());
         let mut lines = Vec::with_capacity(height);
         let mut map = Vec::with_capacity(height);
         let mut at = top;
@@ -99,9 +104,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, header: Rect, content: Rect, halve
             lines.drain(..cut);
             map.drain(..cut);
         }
-        (lines, map)
+        (lines, map, top as isize - centered as isize)
     };
-    app.code.view_offset = 0;
+    app.code.view_offset = offset;
     app.code.row_map = row_map;
     frame.render_widget(Paragraph::new(lines), content);
 }
@@ -120,6 +125,14 @@ fn centered_top(height_of: impl Fn(usize) -> usize, cursor: usize, pane: usize) 
         above += h;
     }
     top
+}
+
+/// The window's first visual row: the wheel offsets the centered row,
+/// and a row pinned by a click overrides both.
+fn scrolled_top(centered: usize, offset: isize, pinned: Option<usize>, total: usize) -> usize {
+    pinned
+        .unwrap_or_else(|| centered.saturating_add_signed(offset))
+        .min(total.saturating_sub(1))
 }
 
 /// Zip two halves into screen rows. The pair is as tall as its taller
@@ -298,5 +311,17 @@ mod tests {
         assert_eq!(centered_top(|at| if at == 49 { 9 } else { 1 }, 50, 20), 48);
         // Near the top of the file there is nothing more to walk up to.
         assert_eq!(centered_top(|_| 1, 3, 20), 0);
+    }
+
+    #[test]
+    fn the_wheel_offsets_the_centered_row_and_a_click_pins_it() {
+        assert_eq!(scrolled_top(40, 3, None, 100), 43);
+        assert_eq!(scrolled_top(40, -3, None, 100), 37);
+        // The offset stops at both ends of the file.
+        assert_eq!(scrolled_top(40, -50, None, 100), 0);
+        assert_eq!(scrolled_top(40, 500, None, 100), 99);
+        // A pinned row overrides the centering and the offset.
+        assert_eq!(scrolled_top(40, 3, Some(7), 100), 7);
+        assert_eq!(scrolled_top(0, 0, None, 0), 0);
     }
 }
