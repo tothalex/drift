@@ -311,6 +311,7 @@
         <tr><th>KEY</th><th>ACTION</th></tr>
         <tr><td>[ / ]</td><td>Widen / narrow the tree-sitter block scope around a change.</td></tr>
         <tr><td>w</td><td>Peek the block under the cursor as it reads now — the code pane switches to the new side only, no deletions, new lines accented. Inside the peek <kbd>[</kbd> / <kbd>]</kbd> walk the enclosing blocks outward and back in; <kbd>w</kbd> again returns to the diff.</td></tr>
+        <tr><td>i / I</td><td>Blame the line under the cursor. <kbd>i</kbd> shows, at the right of the code pane's header, the commit that last changed it — id, author, age, subject. It is the commit <code>git blame</code> names, whatever the review is measured against; a line that is in no commit reads <code>not committed yet</code>. <kbd>I</kbd> lists the commits behind that line in a side panel, newest first, with the selected commit's full message; <kbd>Enter</kbd> reviews that commit on its own with the cursor on the line, and <kbd>B</kbd> picks the scope back. Local reviews only.</td></tr>
         <tr><td>z</td><td>Collapse / expand unchanged lines.</td></tr>
         <tr><td>C</td><td>Fold / unfold comment blocks.</td></tr>
         <tr><td>x / X</td><td>Check a file off as reviewed / uncheck the last one. A file that changes after its check comes back unchecked, marked <code>↻</code>. In a GitHub pull request this ticks the file as "viewed" there too.</td></tr>
