@@ -39,6 +39,7 @@ pub enum Action {
     CopyPath,
     ToggleTree,
     GroupFiles,
+    ToggleSplit,
     GrowTree,
     ShrinkTree,
     PickBoard,
@@ -83,6 +84,7 @@ pub const KEY_DEFAULTS: &[(&str, Action, &[&str])] = &[
     ("agent_send", Action::AgentSend, &["s"]),
     ("toggle_tree", Action::ToggleTree, &["t"]),
     ("group_files", Action::GroupFiles, &["f"]),
+    ("toggle_split", Action::ToggleSplit, &["|"]),
     ("grow_tree", Action::GrowTree, &[">"]),
     ("shrink_tree", Action::ShrinkTree, &["<"]),
     ("pick_board", Action::PickBoard, &["b"]),
@@ -239,6 +241,7 @@ const HELP: &[(&[Action], &str)] = &[
         &[Action::GroupFiles],
         "tree layout: groups (code, tests, docs…) / directories",
     ),
+    (&[Action::ToggleSplit], "diff layout: inline / side by side"),
     (
         &[Action::GrowTree, Action::ShrinkTree],
         "resize panes (or drag the gap)",
@@ -387,5 +390,15 @@ mod tests {
                 "'{name}' is bound but missing from the help overlay"
             );
         }
+    }
+
+    #[test]
+    fn pipe_flips_the_diff_layout() {
+        let map = Keymap::default();
+        assert_eq!(
+            map.action_for(KeyCode::Char('|'), KeyModifiers::NONE),
+            Some(Action::ToggleSplit)
+        );
+        assert_eq!(map.primary_key(Action::ToggleSplit), "|");
     }
 }

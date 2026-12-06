@@ -329,6 +329,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::forge::model::{PrDetail, PrFile};
+    use crate::processor::view::{FlatLine, SplitRow, split_rows};
     use crate::vcs::model::{FileDiff, Hunk, LineKind};
 
     fn detail() -> PrDetail {
@@ -620,5 +621,43 @@ mod tests {
         let added = rows.iter().position(|r| r == "diff:    new();").unwrap();
         assert_eq!(rows[added + 1], "head:zoe");
         assert!(rows.contains(&"head:mia".to_string()));
+    }
+
+    #[test]
+    fn an_old_side_thread_keeps_its_change_paired_in_the_split_view() {
+        let anchor = Anchor {
+            old_line: Some(2),
+            new_line: None,
+            side: Side::Old,
+            ..anchor_new(0)
+        };
+        let data = one_file_data(vec![thread("t1", Some(anchor))]);
+        let view = compute(
+            &data,
+            &HashSet::new(),
+            &data.files[0].changed,
+            &NoVcs,
+            ViewOptions::default(),
+        );
+        // One section, so `rows_of` positions are flat rows.
+        let rows = rows_of(&view);
+        let removed = rows.iter().position(|r| r == "diff:    old();").unwrap();
+        let added = rows.iter().position(|r| r == "diff:    new();").unwrap();
+        // The thread sits between the two rows in flat order…
+        assert!(added > removed + 1);
+        let flats: Vec<FlatLine> = view.flat_lines().collect();
+        let split = split_rows(&flats);
+        // …and they still share one split row, the thread right under it.
+        assert_eq!(
+            split[1],
+            SplitRow::Pair {
+                left: Some(removed),
+                right: Some(added)
+            }
+        );
+        assert_eq!(
+            split[2..].to_vec(),
+            (removed + 1..added).map(SplitRow::Full).collect::<Vec<_>>()
+        );
     }
 }

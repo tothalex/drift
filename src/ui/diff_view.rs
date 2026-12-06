@@ -6,9 +6,11 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use crate::app::code_view::{RowEntry, TextPos};
 use crate::app::{ActionSpot, App, Pane};
+use crate::forge::model::Side;
 use crate::lang::lang_name;
 use crate::processor::comments;
 use crate::processor::highlight::{HighlightSpan, TokenKind};
@@ -17,13 +19,10 @@ use crate::theme::Theme;
 use crate::ui::{CODE_GUTTER, header_style, search_range};
 use crate::vcs::model::{DiffLine, LineKind};
 
-pub fn draw(frame: &mut Frame, app: &mut App, header: Rect, content: Rect) {
+/// The pane header: the shown file's name and its line counts. Shared
+/// with the split view.
+pub(super) fn draw_header(frame: &mut Frame, app: &App, header: Rect) {
     let theme = &app.theme;
-    // Per-language syntax overrides for the shown file, resolved once.
-    let lang = app
-        .current_file()
-        .and_then(|f| lang_name(&f.path))
-        .and_then(|name| theme.for_lang(name));
     let virtual_name = app.current_file().and_then(|f| app.virtual_name(f));
     let title = match (app.current_file(), virtual_name) {
         (_, Some(name)) => name.to_string(),
@@ -50,16 +49,10 @@ pub fn draw(frame: &mut Frame, app: &mut App, header: Rect, content: Rect) {
         ));
     }
     frame.render_widget(Paragraph::new(Line::from(header_spans)), header);
+}
 
-    let dim = Style::default().fg(theme.muted);
-    let mouse_sel = app.code.mouse_selection();
-    let selection = app.code.selection();
-    // The in-flight forge mutation's target row gets the spinner, right
-    // where the user acted.
-    let action = app.action_spot().map(|(spot, frame)| (spot.clone(), frame));
-    let current_path = app.current_file().map(|f| f.path.clone());
-    // The code pane's own search query highlights on every matching row.
-    let search = (!app.code_search().is_empty()).then(|| app.code_search().to_lowercase());
+pub fn draw(frame: &mut Frame, app: &mut App, header: Rect, content: Rect) {
+    draw_header(frame, app, header);
 
     // The window is assembled in visual rows: a line wider than the pane
     // wraps (vim-like) instead of clipping, so one view line can occupy
@@ -70,182 +63,238 @@ pub fn draw(frame: &mut Frame, app: &mut App, header: Rect, content: Rect) {
     let total = app.current_view().map_or(0, FileView::flat_len);
     let height = content.height as usize;
     let width = content.width as usize;
-    let cursor = app.code.cursor.min(total.saturating_sub(1));
     let view_offset = app.code.view_offset;
     let pending_top = app.code.take_pending_top();
-
-    // Per-row styling: visual selection under the cursorline; the
-    // cursorline hides while a mouse selection is in progress. Applied
-    // to every visual row of the view line.
-    let style_row = |index: usize, mut line: Line<'static>| {
-        if selection.is_some_and(|(from, to)| (from..=to).contains(&index)) {
-            line.style = line.style.patch(Style::default().bg(theme.select_bg));
-        }
-        if index == cursor && mouse_sel.is_none() {
-            line.style = line.style.patch(Style::default().bg(theme.cursor_bg));
-        }
-        line
-    };
 
     // rows/row_map are per visual row; row_map records (view line, chars
     // of it consumed before the row) for mouse translation. `offset` is
     // view_offset re-clamped to the content.
-    let (rows, row_map, offset): (Vec<Line>, Vec<(usize, usize)>, isize) = match app.current_view()
-    {
-        None => (Vec::new(), Vec::new(), 0),
-        Some(FileView::Binary) => (
-            vec![style_row(0, Line::styled(" binary file changed", dim))],
-            vec![(0, 0)],
-            0,
-        ),
-        Some(FileView::TooLarge) => (
-            vec![style_row(
+    let (rows, row_map, offset): (Vec<Line>, Vec<RowEntry>, isize) = {
+        let paint = RowPaint::new(app);
+        let cursor = paint.cursor;
+        let dim = Style::default().fg(paint.theme.muted);
+        match app.current_view() {
+            None => (Vec::new(), Vec::new(), 0),
+            Some(FileView::Binary) => (
+                vec![paint.style_row(0, Line::styled(" binary file changed", dim))],
+                vec![RowEntry::Full((0, 0))],
                 0,
-                Line::styled(" diff too large to show — the forge left it out", dim),
-            )],
-            vec![(0, 0)],
-            0,
-        ),
-        Some(FileView::Unchanged) => (
-            vec![style_row(
+            ),
+            Some(FileView::TooLarge) => (
+                vec![paint.style_row(
+                    0,
+                    Line::styled(" diff too large to show — the forge left it out", dim),
+                )],
+                vec![RowEntry::Full((0, 0))],
                 0,
-                Line::styled(" no content changes (rename or mode change)", dim),
-            )],
-            vec![(0, 0)],
-            0,
-        ),
-        Some(view @ FileView::Sections { .. }) => {
-            let flats: Vec<FlatLine> = view.flat_lines().collect();
-            let build = |index: usize, flat: &FlatLine| {
-                let marked = action
-                    .as_ref()
-                    .is_some_and(|(spot, _)| spot_marks(spot, flat, current_path.as_deref()));
-                let mut line = match flat {
-                    FlatLine::Separator => Line::default(),
-                    FlatLine::Line(ViewLine::Collapsed { count }) => Line::styled(
-                        format!("       ⋯ {count} unchanged lines"),
-                        Style::default()
-                            .fg(theme.muted)
-                            .add_modifier(Modifier::ITALIC),
-                    ),
-                    FlatLine::Line(ViewLine::CommentFold { count, summary }) => Line::styled(
-                        format!("      ▏ {summary} ⋯ {count} lines"),
-                        Style::default()
-                            .fg(theme.comment)
-                            .add_modifier(Modifier::ITALIC),
-                    ),
-                    FlatLine::Line(ViewLine::CommentHead {
-                        author,
-                        date,
-                        replies,
-                        resolved,
-                        collapsed,
-                        ..
-                    }) => render_comment_head(theme, author, date, *replies, *resolved, *collapsed),
-                    FlatLine::Line(ViewLine::CommentBody { text, .. }) => Line::from(vec![
-                        Span::styled("      ┃ ", Style::default().fg(theme.thread)),
-                        Span::styled(
-                            text.clone(),
-                            Style::default().add_modifier(Modifier::ITALIC),
-                        ),
-                    ]),
-                    FlatLine::Line(ViewLine::CommentHint { text, .. }) => Line::from(vec![
-                        Span::styled("      ┃ ", Style::default().fg(theme.thread)),
-                        Span::styled(
-                            format!("↳ {text}"),
-                            Style::default()
-                                .fg(theme.muted)
-                                .add_modifier(Modifier::ITALIC),
-                        ),
-                    ]),
-                    FlatLine::Line(ViewLine::Diff {
-                        line,
-                        spans,
-                        emph,
-                        comment,
-                    }) => {
-                        let sel = mouse_sel_range(mouse_sel, index, &line.content);
-                        // Comment-only lines read as prose (flag
-                        // precomputed by the processor) and highlight
-                        // search hits within the prose; code lines get
-                        // the byte-exact renderer.
-                        if sel.is_none() && *comment {
-                            render_comment_line(theme, line, search.as_deref())
-                        } else {
-                            let hit = search
-                                .as_deref()
-                                .and_then(|query| search_range(&line.content, query));
-                            render_diff_line(theme, lang, line, spans, emph, sel, hit)
-                        }
-                    }
-                };
-                if marked && let Some((_, frame)) = &action {
-                    line.push_span(Span::styled(
-                        format!("  {frame}"),
-                        Style::default().fg(theme.thread),
-                    ));
-                }
-                line
-            };
-
-            let gutter = CODE_GUTTER as usize;
-            // Top line: walk up from the cursor until about half the
-            // pane's rows sit above it.
-            let mut centered = cursor;
-            let mut above = 0;
-            while centered > 0 {
-                let h = wrap_line(build(centered - 1, &flats[centered - 1]), width, gutter).len();
-                if above + h > height / 2 {
-                    break;
-                }
-                centered -= 1;
-                above += h;
-            }
-            // Free-scroll (mouse wheel) offsets the centered position; a
-            // click pins the top row instead, overriding both (the
-            // normalization below turns the pin into a plain offset).
-            let mut top = pending_top
-                .unwrap_or_else(|| centered.saturating_add_signed(view_offset))
-                .min(total.saturating_sub(1));
-            let mut rows = Vec::with_capacity(height);
-            let mut map = Vec::with_capacity(height);
-            let mut index = top;
-            while index < total && rows.len() < height {
-                for (row, start) in wrap_line(build(index, &flats[index]), width, gutter) {
-                    if rows.len() == height {
+            ),
+            Some(FileView::Unchanged) => (
+                vec![paint.style_row(
+                    0,
+                    Line::styled(" no content changes (rename or mode change)", dim),
+                )],
+                vec![RowEntry::Full((0, 0))],
+                0,
+            ),
+            Some(view @ FileView::Sections { .. }) => {
+                let flats: Vec<FlatLine> = view.flat_lines().collect();
+                let gutter = CODE_GUTTER as usize;
+                // Top line: walk up from the cursor until about half the
+                // pane's rows sit above it.
+                let mut centered = cursor;
+                let mut above = 0;
+                while centered > 0 {
+                    let line = paint.line(centered - 1, &flats[centered - 1], Side::New);
+                    let h = wrap_line(line, width, gutter).len();
+                    if above + h > height / 2 {
                         break;
                     }
-                    rows.push(style_row(index, row));
-                    map.push((index, start));
+                    centered -= 1;
+                    above += h;
                 }
-                index += 1;
-            }
-            // Ease off at the end of the file: pull the top up until the
-            // pane is full again.
-            while rows.len() < height && top > 0 {
-                top -= 1;
-                for (at, (row, start)) in wrap_line(build(top, &flats[top]), width, gutter)
-                    .into_iter()
-                    .enumerate()
-                {
-                    rows.insert(at, style_row(top, row));
-                    map.insert(at, (top, start));
+                // Free-scroll (mouse wheel) offsets the centered position; a
+                // click pins the top row instead, overriding both (the
+                // normalization below turns the pin into a plain offset).
+                let mut top = pending_top
+                    .unwrap_or_else(|| centered.saturating_add_signed(view_offset))
+                    .min(total.saturating_sub(1));
+                let mut rows = Vec::with_capacity(height);
+                let mut map = Vec::with_capacity(height);
+                let mut index = top;
+                while index < total && rows.len() < height {
+                    let line = paint.line(index, &flats[index], Side::New);
+                    for (row, start) in wrap_line(line, width, gutter) {
+                        if rows.len() == height {
+                            break;
+                        }
+                        rows.push(paint.style_row(index, row));
+                        map.push(RowEntry::Full((index, start)));
+                    }
+                    index += 1;
                 }
+                // Ease off at the end of the file: pull the top up until the
+                // pane is full again.
+                while rows.len() < height && top > 0 {
+                    top -= 1;
+                    let line = paint.line(top, &flats[top], Side::New);
+                    for (at, (row, start)) in wrap_line(line, width, gutter).into_iter().enumerate()
+                    {
+                        rows.insert(at, paint.style_row(top, row));
+                        map.insert(at, RowEntry::Full((top, start)));
+                    }
+                }
+                // A bottom-anchored pull may overshoot; the pulled-in line
+                // then shows only its tail rows.
+                if rows.len() > height {
+                    let cut = rows.len() - height;
+                    rows.drain(..cut);
+                    map.drain(..cut);
+                }
+                (rows, map, top as isize - centered as isize)
             }
-            // A bottom-anchored pull may overshoot; the pulled-in line
-            // then shows only its tail rows.
-            if rows.len() > height {
-                let cut = rows.len() - height;
-                rows.drain(..cut);
-                map.drain(..cut);
-            }
-            (rows, map, top as isize - centered as isize)
         }
     };
 
     app.code.view_offset = offset;
     app.code.row_map = row_map;
     frame.render_widget(Paragraph::new(rows), content);
+}
+
+/// What a row's look depends on besides the row itself, gathered once
+/// per frame. Shared with the split view, which paints the same rows
+/// into two halves.
+pub(super) struct RowPaint<'a> {
+    pub(super) theme: &'a Theme,
+    /// Per-language syntax overrides for the shown file.
+    lang: Option<&'a HashMap<String, Color>>,
+    /// The cursor's view line, clamped to the view.
+    pub(super) cursor: usize,
+    selection: Option<(usize, usize)>,
+    mouse_sel: Option<(TextPos, TextPos)>,
+    /// The code pane's own search query, lowercased; it highlights on
+    /// every matching row.
+    search: Option<String>,
+    /// The in-flight forge mutation's target and its spinner frame.
+    action: Option<(ActionSpot, &'static str)>,
+    path: Option<PathBuf>,
+}
+
+impl<'a> RowPaint<'a> {
+    /// Borrows `app` for as long as the painter lives: take the pending
+    /// top row before, write the row map after.
+    pub(super) fn new(app: &'a App) -> RowPaint<'a> {
+        let theme = &app.theme;
+        let total = app.current_view().map_or(0, FileView::flat_len);
+        RowPaint {
+            theme,
+            lang: app
+                .current_file()
+                .and_then(|f| lang_name(&f.path))
+                .and_then(|name| theme.for_lang(name)),
+            cursor: app.code.cursor.min(total.saturating_sub(1)),
+            selection: app.code.selection(),
+            mouse_sel: app.code.mouse_selection(),
+            search: (!app.code_search().is_empty()).then(|| app.code_search().to_lowercase()),
+            action: app.action_spot().map(|(spot, frame)| (spot.clone(), frame)),
+            path: app.current_file().map(|f| f.path.clone()),
+        }
+    }
+
+    /// The styled line of view line `index`. `side` is the side of the
+    /// diff it is drawn for.
+    pub(super) fn line(&self, index: usize, flat: &FlatLine, side: Side) -> Line<'static> {
+        let theme = self.theme;
+        let marked = self
+            .action
+            .as_ref()
+            .is_some_and(|(spot, _)| spot_marks(spot, flat, self.path.as_deref()));
+        let mut line = match flat {
+            FlatLine::Separator => Line::default(),
+            FlatLine::Line(ViewLine::Collapsed { count }) => Line::styled(
+                format!("       ⋯ {count} unchanged lines"),
+                Style::default()
+                    .fg(theme.muted)
+                    .add_modifier(Modifier::ITALIC),
+            ),
+            FlatLine::Line(ViewLine::CommentFold { count, summary }) => Line::styled(
+                format!("      ▏ {summary} ⋯ {count} lines"),
+                Style::default()
+                    .fg(theme.comment)
+                    .add_modifier(Modifier::ITALIC),
+            ),
+            FlatLine::Line(ViewLine::CommentHead {
+                author,
+                date,
+                replies,
+                resolved,
+                collapsed,
+                ..
+            }) => render_comment_head(theme, author, date, *replies, *resolved, *collapsed),
+            FlatLine::Line(ViewLine::CommentBody { text, .. }) => Line::from(vec![
+                Span::styled("      ┃ ", Style::default().fg(theme.thread)),
+                Span::styled(
+                    text.clone(),
+                    Style::default().add_modifier(Modifier::ITALIC),
+                ),
+            ]),
+            FlatLine::Line(ViewLine::CommentHint { text, .. }) => Line::from(vec![
+                Span::styled("      ┃ ", Style::default().fg(theme.thread)),
+                Span::styled(
+                    format!("↳ {text}"),
+                    Style::default()
+                        .fg(theme.muted)
+                        .add_modifier(Modifier::ITALIC),
+                ),
+            ]),
+            FlatLine::Line(ViewLine::Diff {
+                line,
+                spans,
+                emph,
+                comment,
+            }) => {
+                let sel = mouse_sel_range(self.mouse_sel, index, &line.content);
+                // Comment-only lines read as prose (flag
+                // precomputed by the processor) and highlight
+                // search hits within the prose; code lines get
+                // the byte-exact renderer.
+                if sel.is_none() && *comment {
+                    render_comment_line(theme, line, self.search.as_deref(), side)
+                } else {
+                    let hit = self
+                        .search
+                        .as_deref()
+                        .and_then(|query| search_range(&line.content, query));
+                    render_diff_line(theme, self.lang, line, spans, emph, sel, hit, side)
+                }
+            }
+        };
+        // The in-flight forge mutation's target row gets the spinner,
+        // right where the user acted.
+        if marked && let Some((_, frame)) = &self.action {
+            line.push_span(Span::styled(
+                format!("  {frame}"),
+                Style::default().fg(theme.thread),
+            ));
+        }
+        line
+    }
+
+    /// Per-row styling: visual selection under the cursorline; the
+    /// cursorline hides while a mouse selection is in progress. Applied
+    /// to every visual row of the view line.
+    pub(super) fn style_row(&self, index: usize, mut line: Line<'static>) -> Line<'static> {
+        let theme = self.theme;
+        if self
+            .selection
+            .is_some_and(|(from, to)| (from..=to).contains(&index))
+        {
+            line.style = line.style.patch(Style::default().bg(theme.select_bg));
+        }
+        if index == self.cursor && self.mouse_sel.is_none() {
+            line.style = line.style.patch(Style::default().bg(theme.cursor_bg));
+        }
+        line
+    }
 }
 
 /// Split a styled line into visual rows of at most `width` cells;
@@ -394,11 +443,16 @@ fn render_comment_head(
 /// line was added/removed), original indent, a quote bar in place of the
 /// comment markers, and an amber review tag when it starts with one. A
 /// search hit highlights within the prose, keeping the prose rendering.
-fn render_comment_line(theme: &Theme, line: &DiffLine, query_lower: Option<&str>) -> Line<'static> {
+fn render_comment_line(
+    theme: &Theme,
+    line: &DiffLine,
+    query_lower: Option<&str>,
+    side: Side,
+) -> Line<'static> {
     let prose = Style::default()
         .fg(theme.comment)
         .add_modifier(Modifier::ITALIC);
-    let (bar, accent, number) = gutter_parts(theme, line);
+    let (bar, accent, number) = gutter_parts(theme, line, side);
     let number_style = accent.map_or(Style::default().fg(theme.muted), |c| Style::default().fg(c));
     let indent: String = line
         .content
@@ -444,8 +498,9 @@ fn render_diff_line(
     emph: &[(usize, usize)],
     sel: Option<(usize, usize)>,
     search: Option<(usize, usize)>,
+    side: Side,
 ) -> Line<'static> {
-    let (bar, accent, number) = gutter_parts(theme, line);
+    let (bar, accent, number) = gutter_parts(theme, line, side);
     let emph_bg = match line.kind {
         LineKind::Added => theme.emph_added_bg,
         LineKind::Removed => theme.emph_removed_bg,
@@ -472,11 +527,22 @@ fn render_diff_line(
 
 /// Accent bar, its color, and the gutter line number for a diff line.
 /// Removed lines show their old-side number; the color disambiguates.
-fn gutter_parts(theme: &Theme, line: &DiffLine) -> (&'static str, Option<Color>, Option<u32>) {
+/// A context line shows the number of the side it is drawn for: the new
+/// side inline and in the split view's right half, the old side in its
+/// left half.
+fn gutter_parts(
+    theme: &Theme,
+    line: &DiffLine,
+    side: Side,
+) -> (&'static str, Option<Color>, Option<u32>) {
+    let context = match side {
+        Side::Old => line.old_lineno,
+        Side::New => line.new_lineno,
+    };
     match line.kind {
         LineKind::Added => ("▎", Some(theme.added), line.new_lineno),
         LineKind::Removed => ("▎", Some(theme.removed), line.old_lineno),
-        LineKind::Context => (" ", None, line.new_lineno),
+        LineKind::Context => (" ", None, context),
     }
 }
 
@@ -628,5 +694,24 @@ mod tests {
         // An indent as wide as the pane still leaves one content cell.
         let rows = wrap_line(Line::from("abcd"), 2, 6);
         assert_eq!(texts(&rows), vec!["ab", " c", " d"]);
+    }
+
+    #[test]
+    fn a_context_row_numbers_the_side_it_is_drawn_for() {
+        let theme = Theme::default();
+        let line = |kind, old, new| DiffLine {
+            kind,
+            old_lineno: old,
+            new_lineno: new,
+            content: String::new(),
+        };
+        let context = line(LineKind::Context, Some(10), Some(12));
+        assert_eq!(gutter_parts(&theme, &context, Side::New).2, Some(12));
+        assert_eq!(gutter_parts(&theme, &context, Side::Old).2, Some(10));
+        // A changed row has one number, whichever half shows it.
+        let removed = line(LineKind::Removed, Some(10), None);
+        assert_eq!(gutter_parts(&theme, &removed, Side::New).2, Some(10));
+        let added = line(LineKind::Added, None, Some(12));
+        assert_eq!(gutter_parts(&theme, &added, Side::Old).2, Some(12));
     }
 }

@@ -1,7 +1,9 @@
-//! Pane geometry: the rendered rectangles (for mouse hit-testing) and the
-//! resizable tree/code split.
+//! Pane geometry: the rendered rectangles (for mouse hit-testing), the
+//! resizable tree/code split, and the code pane's side-by-side halves.
 
 use ratatui::layout::{Position, Rect};
+
+use crate::ui::CODE_GUTTER;
 
 pub struct PaneLayout {
     /// Content rectangles from the last render.
@@ -56,5 +58,93 @@ impl PaneLayout {
         let rel = u32::from(column.saturating_sub(self.main_area.x));
         let percent = (rel * 100 / u32::from(self.main_area.width)) as isize;
         self.split_percent = percent.clamp(10, 85) as u16;
+    }
+}
+
+/// The narrowest half the code pane splits into: five gutters wide, so
+/// the gutter takes at most a fifth of a half and 24 cells stay for
+/// code.
+pub const MIN_HALF_WIDTH: u16 = 5 * CODE_GUTTER;
+
+/// The narrowest code pane that splits: two halves and the divider.
+pub const MIN_SPLIT_WIDTH: u16 = 2 * MIN_HALF_WIDTH + 1;
+
+/// The code pane as two halves around a one-cell divider, in pane
+/// columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Halves {
+    /// Cells of the left half, which starts at column 0.
+    pub left: u16,
+    /// Column where the right half starts; the divider is the cell
+    /// before it.
+    pub right_x: u16,
+    /// Cells of the right half.
+    pub right: u16,
+}
+
+/// Split a code pane `width` cells wide, or `None` when a half would be
+/// narrower than [`MIN_HALF_WIDTH`]. An odd cell goes to the right half.
+pub fn code_halves(width: u16) -> Option<Halves> {
+    let left = width.saturating_sub(1) / 2;
+    (left >= MIN_HALF_WIDTH).then(|| Halves {
+        left,
+        right_x: left + 1,
+        right: width - 1 - left,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pane_splits_into_two_halves_around_a_divider() {
+        assert_eq!(
+            code_halves(101),
+            Some(Halves {
+                left: 50,
+                right_x: 51,
+                right: 50
+            })
+        );
+        // The odd cell goes to the right half.
+        assert_eq!(
+            code_halves(100),
+            Some(Halves {
+                left: 49,
+                right_x: 50,
+                right: 50
+            })
+        );
+        for width in MIN_SPLIT_WIDTH..=400 {
+            let halves = code_halves(width).unwrap();
+            assert_eq!(halves.left + 1 + halves.right, width);
+            assert_eq!(halves.right_x, halves.left + 1);
+        }
+    }
+
+    #[test]
+    fn a_pane_too_narrow_for_two_halves_does_not_split() {
+        assert_eq!(MIN_SPLIT_WIDTH, 61);
+        assert_eq!(code_halves(60), None);
+        assert_eq!(code_halves(0), None);
+        assert_eq!(
+            code_halves(61),
+            Some(Halves {
+                left: 30,
+                right_x: 31,
+                right: 30
+            })
+        );
+        // An 80-column terminal with the tree at its default width
+        // leaves the code pane 62 cells.
+        assert_eq!(
+            code_halves(62),
+            Some(Halves {
+                left: 30,
+                right_x: 31,
+                right: 31
+            })
+        );
     }
 }

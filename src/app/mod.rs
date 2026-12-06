@@ -43,16 +43,15 @@ use crate::keymap::{Action, Keymap};
 use crate::processor::view::{FileView, FlatLine, ViewLine, char_to_byte};
 use crate::theme::Theme;
 use crate::tree::{FileTree, Layout};
-use crate::ui::CODE_GUTTER;
 use crate::vcs::model::{
     ChangedFile, CommitDetail, CommitInfo, Comparison, FileDiff, LineKind, RevisionId, Scope,
     WorktreeStats,
 };
 use crate::vcs::{self, Vcs};
 
-use code_view::{CodeView, TextPos};
+use code_view::{CodeView, DiffLayout, TextPos};
 use compose::{Compose, ComposeKind};
-use panes::PaneLayout;
+use panes::{Halves, PaneLayout, code_halves};
 use peek::Peek;
 use picker::pr_label;
 pub use picker::{
@@ -278,6 +277,9 @@ pub struct App {
     /// How the tree arranges the files: review groups (code, tests,
     /// docs…) or plain directories.
     tree_layout: Layout,
+    /// How the code pane lays the diff out. Render-only: the view's
+    /// rows, the cursor and every selection are the same in both.
+    diff_layout: DiffLayout,
     /// Files of the list that are machine-written (lockfiles, codegen):
     /// dimmed in the tree and stepped over by file navigation.
     generated: HashSet<PathBuf>,
@@ -351,6 +353,7 @@ impl App {
             picker_search_input: false,
             checks_by_target: HashMap::new(),
             tree_layout: config.tree_layout,
+            diff_layout: config.diff_layout,
             generated: HashSet::new(),
             quit: false,
         };
@@ -386,6 +389,20 @@ impl App {
     /// The open peek, if any.
     pub fn peek(&self) -> Option<&Peek> {
         self.peek.as_ref()
+    }
+
+    /// The halves the code pane renders side by side in, or `None` when
+    /// it reads inline: the layout is inline, the view has no rows to
+    /// pair (binary, too large, unchanged), or the pane is too narrow
+    /// for two halves.
+    pub fn split_halves(&self) -> Option<Halves> {
+        if self.diff_layout != DiffLayout::Split {
+            return None;
+        }
+        if !matches!(self.current_view(), Some(FileView::Sections { .. })) {
+            return None;
+        }
+        code_halves(self.layout.code_area.width)
     }
 
     /// The language-install prompt to draw, if one is being offered.
@@ -961,6 +978,7 @@ impl App {
                     self.focus = Pane::Code;
                 }
             }
+            Action::ToggleSplit => self.toggle_split(),
             Action::CheckFile => self.toggle_check()?,
             Action::UncheckLast => self.uncheck_last()?,
             Action::Visual => self.code.toggle_visual(),
@@ -2797,6 +2815,16 @@ impl App {
         self.sync_current()
     }
 
+    /// `|`: flip the code pane between the inline diff and the
+    /// side-by-side one. Only the layout changes — the rows, the cursor
+    /// and every selection stay. The wheel offset is dropped: it counts
+    /// flat rows in one layout and split rows in the other.
+    fn toggle_split(&mut self) {
+        self.diff_layout = self.diff_layout.other();
+        self.code.view_offset = 0;
+        self.notice = Some(self.diff_layout.notice(self.layout.code_area.width));
+    }
+
     /// Mark the list's generated files: the repository's attributes
     /// first, built-in lockfile and codegen names for the rest.
     fn classify_generated(&mut self) {
@@ -3366,10 +3394,7 @@ impl App {
     fn position_to_text(&self, position: Position) -> TextPos {
         let area = self.layout.code_area;
         let row = position.y.saturating_sub(area.y) as usize;
-        let map = &self.code.row_map;
-        let (line, start) = map.get(row).or(map.last()).copied().unwrap_or((0, 0));
-        let ch = start.saturating_sub(CODE_GUTTER as usize)
-            + position.x.saturating_sub(area.x + CODE_GUTTER) as usize;
+        let (line, ch) = self.code.text_at(row, position.x.saturating_sub(area.x));
         (line.min(self.view_len().saturating_sub(1)), ch)
     }
 
@@ -3593,6 +3618,65 @@ mod tests {
         let root = app.canonical_root();
         app.switch_worktree(&root, None).unwrap();
         assert!(app.review.contains(Path::new("src/live.rs")));
+    }
+
+    #[test]
+    fn toggling_the_diff_layout_keeps_the_cursor_row() {
+        let mut app = two_branch_app();
+        app.layout.code_area.width = 120;
+        app.code.cursor = 7;
+        app.code.view_offset = 5;
+        app.toggle_split();
+        assert_eq!(app.diff_layout, DiffLayout::Split);
+        // Render-only: the cursor stays on its flat row. The wheel
+        // offset counts different rows in the two layouts, so it goes.
+        assert_eq!(app.code.cursor, 7);
+        assert_eq!(app.code.view_offset, 0);
+        assert_eq!(app.notice.as_deref(), Some("diff: split"));
+        app.toggle_split();
+        assert_eq!(app.diff_layout, DiffLayout::Inline);
+        assert_eq!(app.notice.as_deref(), Some("diff: inline"));
+    }
+
+    #[test]
+    fn split_needs_the_layout_a_view_with_rows_and_a_wide_pane() {
+        let mut app = two_branch_app();
+        app.layout.code_area.width = 120;
+        app.toggle_split();
+        // No file shown: nothing to lay side by side.
+        assert_eq!(app.split_halves(), None);
+        let path = PathBuf::from("src/lib.rs");
+        app.files = vec![ChangedFile {
+            status: crate::vcs::model::FileStatus::Modified,
+            path: path.clone(),
+            old_path: None,
+        }];
+        app.current = Some(0);
+        let view = FileView::Sections {
+            sections: Vec::new(),
+            scope_max: 0,
+            diffstat: (0, 0),
+        };
+        app.cache.insert_if_absent(path, view);
+        assert!(app.split_halves().is_some());
+        assert_eq!(app.split_halves(), code_halves(120));
+        app.layout.code_area.width = 60;
+        assert_eq!(app.split_halves(), None);
+        app.layout.code_area.width = 120;
+        app.toggle_split();
+        assert_eq!(app.split_halves(), None);
+    }
+
+    #[test]
+    fn split_on_a_narrow_pane_says_why_it_reads_inline() {
+        let mut app = two_branch_app();
+        app.layout.code_area.width = 50;
+        app.toggle_split();
+        // The layout is on all the same: widening the pane splits it.
+        assert_eq!(app.diff_layout, DiffLayout::Split);
+        assert_eq!(app.split_halves(), None);
+        let notice = app.notice.clone().unwrap_or_default();
+        assert!(notice.contains("inline"), "{notice}");
     }
 
     fn parts(command: &std::process::Command) -> (String, Vec<String>) {

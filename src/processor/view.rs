@@ -1,7 +1,7 @@
 //! The display model: what the UI renders for one file.
 
 use crate::processor::highlight::HighlightSpan;
-use crate::vcs::model::DiffLine;
+use crate::vcs::model::{DiffLine, LineKind};
 
 #[derive(Debug)]
 pub enum FileView {
@@ -165,6 +165,111 @@ impl FileView {
     }
 }
 
+/// One row of the side-by-side layout — a split row — naming the flat
+/// rows it shows. The layout is a projection for display only: the
+/// cursor, selections and every index stay on flat rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitRow {
+    /// A flat row spanning both halves: a separator, a fold, or a row of
+    /// a review thread.
+    Full(usize),
+    /// The old side on the left, the new side on the right. A context
+    /// row is the same flat row on both; a change pairs its removed and
+    /// added rows in order, the longer run facing `None`.
+    Pair {
+        left: Option<usize>,
+        right: Option<usize>,
+    },
+}
+
+/// Project the flat rows onto split rows; every flat row lands in
+/// exactly one. Pairing is positional within a change, the
+/// correspondence the word-level emphasis uses. Review threads are
+/// spliced under the line they anchor to, which can put one between a
+/// removed run and its added run: the pairing looks through thread rows,
+/// and each follows the split row of the line it hangs under.
+pub fn split_rows(flats: &[FlatLine<'_>]) -> Vec<SplitRow> {
+    let kind = |at: usize| match flats.get(at) {
+        Some(FlatLine::Line(ViewLine::Diff { line, .. })) => Some(line.kind),
+        _ => None,
+    };
+    let is_thread = |at: usize| {
+        matches!(
+            flats.get(at),
+            Some(FlatLine::Line(
+                ViewLine::CommentHead { .. }
+                    | ViewLine::CommentBody { .. }
+                    | ViewLine::CommentHint { .. }
+            ))
+        )
+    };
+    let mut rows = Vec::with_capacity(flats.len());
+    let mut at = 0;
+    while at < flats.len() {
+        match kind(at) {
+            None => {
+                rows.push(SplitRow::Full(at));
+                at += 1;
+            }
+            Some(LineKind::Context) => {
+                rows.push(SplitRow::Pair {
+                    left: Some(at),
+                    right: Some(at),
+                });
+                at += 1;
+            }
+            Some(_) => {
+                // One change: its removed lines, then its added lines,
+                // each with the thread rows hanging under it.
+                let mut run = |wanted: LineKind| {
+                    let mut lines: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
+                    while kind(at) == Some(wanted) {
+                        let line = at;
+                        at += 1;
+                        let threads = at;
+                        while is_thread(at) {
+                            at += 1;
+                        }
+                        lines.push((line, threads..at));
+                    }
+                    lines
+                };
+                let removed = run(LineKind::Removed);
+                let added = run(LineKind::Added);
+                for nth in 0..removed.len().max(added.len()) {
+                    let (left, right) = (removed.get(nth), added.get(nth));
+                    rows.push(SplitRow::Pair {
+                        left: left.map(|(line, _)| *line),
+                        right: right.map(|(line, _)| *line),
+                    });
+                    let threads = left
+                        .into_iter()
+                        .chain(right)
+                        .flat_map(|(_, threads)| threads.clone());
+                    rows.extend(threads.map(SplitRow::Full));
+                }
+            }
+        }
+    }
+    rows
+}
+
+/// The split row holding each flat row: `split_row_of(rows, n)[flat]`
+/// indexes `rows`.
+pub fn split_row_of(rows: &[SplitRow], flat_len: usize) -> Vec<usize> {
+    let mut row_of = vec![0; flat_len];
+    for (at, row) in rows.iter().enumerate() {
+        let flats = match *row {
+            SplitRow::Full(flat) => [Some(flat), None],
+            SplitRow::Pair { left, right } => [left, right],
+        };
+        for flat in flats.into_iter().flatten() {
+            row_of[flat] = at;
+        }
+    }
+    row_of
+}
+
 /// Byte offset of the `ch`-th character of `s` (clamped to the end).
 pub fn char_to_byte(s: &str, ch: usize) -> usize {
     s.char_indices().nth(ch).map_or(s.len(), |(i, _)| i)
@@ -172,8 +277,12 @@ pub fn char_to_byte(s: &str, ch: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
+    use crate::processor::{ViewOptions, process};
     use crate::vcs::model::LineKind;
+    use crate::vcs::unidiff;
 
     fn diff_line(content: &str) -> ViewLine {
         ViewLine::diff(DiffLine {
@@ -253,5 +362,226 @@ mod tests {
         assert_eq!(char_to_byte("abc", 1), 1);
         assert_eq!(char_to_byte("abc", 99), 3);
         assert_eq!(char_to_byte("é_", 1), 2); // multi-byte
+    }
+
+    fn row(kind: LineKind) -> ViewLine {
+        ViewLine::diff(DiffLine {
+            kind,
+            old_lineno: None,
+            new_lineno: None,
+            content: String::new(),
+        })
+    }
+
+    fn head() -> ViewLine {
+        ViewLine::CommentHead {
+            key: "t".to_string(),
+            id: "1".to_string(),
+            author: "mia".to_string(),
+            date: String::new(),
+            replies: 0,
+            resolved: None,
+            collapsed: false,
+        }
+    }
+
+    fn body() -> ViewLine {
+        ViewLine::CommentBody {
+            key: "t".to_string(),
+            id: "1".to_string(),
+            text: "why this?".to_string(),
+        }
+    }
+
+    fn sections(parts: Vec<Vec<ViewLine>>) -> FileView {
+        FileView::Sections {
+            sections: parts.into_iter().map(|lines| Section { lines }).collect(),
+            scope_max: 0,
+            diffstat: (0, 0),
+        }
+    }
+
+    fn projected(view: &FileView) -> Vec<SplitRow> {
+        split_rows(&view.flat_lines().collect::<Vec<_>>())
+    }
+
+    fn pair(left: Option<usize>, right: Option<usize>) -> SplitRow {
+        SplitRow::Pair { left, right }
+    }
+
+    /// The flat rows a split row shows, each once.
+    fn flats_of(row: SplitRow) -> Vec<usize> {
+        match row {
+            SplitRow::Full(flat) => vec![flat],
+            // A context row is one flat row shown on both sides.
+            SplitRow::Pair { left, right } if left == right => left.into_iter().collect(),
+            SplitRow::Pair { left, right } => left.into_iter().chain(right).collect(),
+        }
+    }
+
+    #[test]
+    fn context_sits_on_both_sides_and_a_change_pairs_in_order() {
+        let patch = "\
+@@ -1,4 +1,5 @@
+ keep
+-old one
+-old two
++new one
++new two
++new three
+ tail";
+        // No source: the hunk fallback shows exactly the diff's lines.
+        let view = process(
+            Path::new("notes.txt"),
+            &unidiff::parse(patch),
+            None,
+            None,
+            ViewOptions::default(),
+        );
+        // Three added rows against two removed: the third faces a blank.
+        assert_eq!(
+            projected(&view),
+            vec![
+                pair(Some(0), Some(0)),
+                pair(Some(1), Some(3)),
+                pair(Some(2), Some(4)),
+                pair(None, Some(5)),
+                pair(Some(6), Some(6)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_longer_removed_run_faces_blanks_on_the_right() {
+        use LineKind::{Added, Removed};
+        let view = sections(vec![vec![
+            row(Removed),
+            row(Removed),
+            row(Removed),
+            row(Added),
+        ]]);
+        assert_eq!(
+            projected(&view),
+            vec![
+                pair(Some(0), Some(3)),
+                pair(Some(1), None),
+                pair(Some(2), None)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_thread_between_the_runs_does_not_break_the_pair() {
+        use LineKind::{Added, Context, Removed};
+        // An old-side thread is spliced right under its removed row,
+        // ahead of the added run.
+        let view = sections(vec![vec![
+            row(Context),
+            row(Removed),
+            head(),
+            body(),
+            row(Added),
+            row(Added),
+        ]]);
+        assert_eq!(
+            projected(&view),
+            vec![
+                pair(Some(0), Some(0)),
+                pair(Some(1), Some(4)),
+                SplitRow::Full(2),
+                SplitRow::Full(3),
+                pair(None, Some(5)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_thread_follows_the_visual_row_of_the_line_it_hangs_under() {
+        use LineKind::{Added, Removed};
+        // Row 2 hangs under removed row 1; rows 4 and 5 under added row 3.
+        let view = sections(vec![vec![
+            row(Removed),
+            row(Removed),
+            head(),
+            row(Added),
+            head(),
+            body(),
+            row(Added),
+        ]]);
+        assert_eq!(
+            projected(&view),
+            vec![
+                pair(Some(0), Some(3)),
+                SplitRow::Full(4),
+                SplitRow::Full(5),
+                pair(Some(1), Some(6)),
+                SplitRow::Full(2),
+            ]
+        );
+    }
+
+    #[test]
+    fn folds_separators_and_loose_thread_rows_span_both_halves() {
+        let view = sections(vec![
+            vec![
+                ViewLine::Collapsed { count: 5 },
+                row(LineKind::Context),
+                ViewLine::CommentFold {
+                    count: 3,
+                    summary: String::new(),
+                },
+            ],
+            vec![head(), body()],
+        ]);
+        // Row 3 is the separator between the two sections.
+        assert_eq!(
+            projected(&view),
+            vec![
+                SplitRow::Full(0),
+                pair(Some(1), Some(1)),
+                SplitRow::Full(2),
+                SplitRow::Full(3),
+                SplitRow::Full(4),
+                SplitRow::Full(5),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_removed_row_after_added_rows_starts_a_new_change() {
+        use LineKind::{Added, Removed};
+        let view = sections(vec![vec![row(Added), row(Removed), row(Added)]]);
+        assert_eq!(
+            projected(&view),
+            vec![pair(None, Some(0)), pair(Some(1), Some(2))]
+        );
+    }
+
+    #[test]
+    fn every_flat_row_lands_in_exactly_one_visual_row() {
+        use LineKind::{Added, Context, Removed};
+        let view = sections(vec![
+            vec![
+                row(Context),
+                row(Removed),
+                head(),
+                row(Removed),
+                row(Added),
+                body(),
+                ViewLine::Collapsed { count: 2 },
+            ],
+            vec![row(Added), row(Context)],
+        ]);
+        let rows = projected(&view);
+        let mut seen: Vec<usize> = rows.iter().flat_map(|row| flats_of(*row)).collect();
+        seen.sort_unstable();
+        assert_eq!(seen, (0..view.flat_len()).collect::<Vec<_>>());
+        // The inverse lookup agrees with the projection.
+        let row_of = split_row_of(&rows, view.flat_len());
+        for (at, row) in rows.iter().enumerate() {
+            for flat in flats_of(*row) {
+                assert_eq!(row_of[flat], at);
+            }
+        }
     }
 }
