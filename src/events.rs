@@ -15,7 +15,7 @@ use notify::{RecursiveMode, Watcher};
 use crate::app::review::Stamp;
 use crate::forge::model::{Comment, CommentThread, PrData, PullRequest};
 use crate::processor::view::FileView;
-use crate::vcs::model::{Blame, ChangedFile, Comparison, RevisionId};
+use crate::vcs::model::{Blame, ChangedFile, Comparison, LineCommit, RevisionId};
 
 /// A finished status scan: the comparison (re-resolved when git
 /// metadata moved), its change list, and the review checks whose file
@@ -43,6 +43,12 @@ pub enum AppEvent {
         epoch: u64,
         path: PathBuf,
         blame: Blame,
+    },
+    /// One line's history finished walking (`None`: the line is in no
+    /// commit yet); stale sequences are discarded.
+    LineHistoryReady {
+        seq: u64,
+        steps: Option<Vec<LineCommit>>,
     },
     /// A debounced batch from the filesystem watcher: repo-relative paths
     /// that changed (already filtered against the VCS ignore rules), and

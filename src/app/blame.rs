@@ -13,7 +13,8 @@ use crate::processor::view::{FlatLine, ViewLine};
 use crate::vcs;
 use crate::vcs::blame::Source;
 use crate::vcs::model::{
-    Blame, BlameCommit, ChangedFile, Comparison, FileStatus, Origin, RevisionId,
+    Blame, BlameCommit, ChangedFile, Comparison, DiffLine, FileStatus, LineCommit, Origin,
+    RevisionId,
 };
 
 use super::picker::{ago, fit_summary};
@@ -42,18 +43,8 @@ pub struct BlameState {
     /// The tip of the work side as the last status scan saw it. `None`
     /// before the first, which therefore empties the cache once.
     tip: Option<RevisionId>,
-}
-
-/// What the code pane's header says about the row under the cursor.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Readout<'a> {
-    /// Nothing to say: the readout is off, the row is not a line of
-    /// the diff, or blame does not reach it.
-    Hidden,
-    Loading,
-    /// The line is in the working tree only.
-    NotCommitted,
-    Commit(&'a BlameCommit),
+    /// The newest history request; answers to older ones are dropped.
+    history_seq: u64,
 }
 
 impl BlameState {
@@ -103,10 +94,51 @@ impl BlameState {
         self.files.insert(path, blame);
     }
 
+    pub fn next_history_seq(&mut self) -> u64 {
+        self.history_seq += 1;
+        self.history_seq
+    }
+
     /// Is `path`'s new side older than its working-tree copy?
     fn rereading(&self, path: &Path) -> bool {
         self.stale.contains(path) || self.pending.contains(path)
     }
+}
+
+/// The line-history panel: the commits behind one line, newest first.
+/// Enter reviews the commit under the cursor.
+pub struct HistoryPicker {
+    /// The line the list is the history of, e.g. `src/app/mod.rs:120`.
+    pub title: String,
+    pub steps: Vec<LineCommit>,
+    /// The walk is still running; the list fills in when it lands.
+    pub loading: bool,
+    pub seq: u64,
+    pub cursor: usize,
+}
+
+impl HistoryPicker {
+    pub fn loading(title: String, seq: u64) -> HistoryPicker {
+        HistoryPicker {
+            title,
+            steps: Vec::new(),
+            loading: true,
+            seq,
+            cursor: 0,
+        }
+    }
+}
+
+/// What the code pane's header says about the row under the cursor.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Readout<'a> {
+    /// Nothing to say: the readout is off, the row is not a line of
+    /// the diff, or blame does not reach it.
+    Hidden,
+    Loading,
+    /// The line is in the working tree only.
+    NotCommitted,
+    Commit(&'a BlameCommit),
 }
 
 /// Whether any line of the file can be in a commit. An untracked file
@@ -178,6 +210,19 @@ pub fn fit_readout(text: &str, width: usize) -> Option<String> {
     (width >= MIN_READOUT).then(|| fit_summary(text, width))
 }
 
+/// One row of the history panel: id, age, author, subject.
+pub fn history_row(step: &LineCommit, now: i64, width: usize) -> String {
+    let commit = &step.commit;
+    let row = format!(
+        "{} {:>3}  {}  {}",
+        commit.short_id,
+        ago(now, commit.time),
+        commit.author,
+        commit.summary
+    );
+    fit_summary(&row, width)
+}
+
 /// Blame both sides of `file` off the main thread. The worker opens
 /// its own repository handle and always answers — what cannot be
 /// blamed comes back empty, so the readout never waits forever.
@@ -200,10 +245,28 @@ pub fn spawn_blame(
     });
 }
 
+/// Walk the history of diff row `line` off the main thread.
+pub fn spawn_line_history(
+    tx: Sender<AppEvent>,
+    root: PathBuf,
+    cmp: Comparison,
+    file: ChangedFile,
+    line: DiffLine,
+    seq: u64,
+) {
+    std::thread::spawn(move || {
+        let steps = match vcs::detect(&root) {
+            Ok(vcs) => vcs.line_history(&cmp, &file, &line),
+            Err(_) => Some(Vec::new()),
+        };
+        let _ = tx.send(AppEvent::LineHistoryReady { seq, steps });
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vcs::model::{DiffLine, LineKind, Scope};
+    use crate::vcs::model::{LineKind, Scope};
 
     const NOW: i64 = 1_000_000_000;
 
@@ -468,5 +531,28 @@ mod tests {
         assert!(moved("bbb", None, Scope::All));
         assert!(moved("aaa", Some("ccc"), Scope::All));
         assert!(moved("aaa", None, Scope::Committed));
+    }
+
+    #[test]
+    fn a_history_row_aligns_the_age_and_clips_the_subject() {
+        let step = LineCommit {
+            commit: commit("fix: the thing"),
+            message: "fix: the thing\n\nBecause.".to_string(),
+            path: PathBuf::from("src/lib.rs"),
+            lineno: 7,
+        };
+        assert_eq!(
+            history_row(&step, NOW, 80),
+            "a1b2c3d  3d  Ada  fix: the thing"
+        );
+        assert_eq!(history_row(&step, NOW, 22), "a1b2c3d  3d  Ada  fix…");
+        let fresh = LineCommit {
+            commit: BlameCommit {
+                time: NOW - 30,
+                ..commit("wip")
+            },
+            ..step
+        };
+        assert_eq!(history_row(&fresh, NOW, 80), "a1b2c3d now  Ada  wip");
     }
 }

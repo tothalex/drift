@@ -45,13 +45,14 @@ use crate::processor::view::{FileView, FlatLine, ViewLine, char_to_byte};
 use crate::theme::Theme;
 use crate::tree::{FileTree, Layout};
 use crate::ui::CODE_GUTTER;
+use crate::vcs::blame::Source;
 use crate::vcs::model::{
-    ChangedFile, CommitDetail, CommitInfo, Comparison, FileDiff, LineKind, RevisionId, Scope,
-    WorktreeStats,
+    ChangedFile, CommitDetail, CommitInfo, Comparison, FileDiff, LineCommit, LineKind, RevisionId,
+    Scope, WorktreeStats,
 };
 use crate::vcs::{self, Vcs};
 
-use blame::{BlameState, Readout};
+use blame::{BlameState, HistoryPicker, Readout};
 use code_view::{CodeView, TextPos};
 use compose::{Compose, ComposeKind};
 use panes::PaneLayout;
@@ -709,6 +710,10 @@ impl App {
                     self.blame.finish(epoch, path, blame);
                     Ok(())
                 }
+                AppEvent::LineHistoryReady { seq, steps } => {
+                    self.on_line_history(seq, steps);
+                    Ok(())
+                }
                 AppEvent::FsChanged { paths, meta } => {
                     self.on_fs_changed(paths, meta);
                     Ok(())
@@ -961,10 +966,11 @@ impl App {
             Action::ScopeWiden => self.adjust_scope(count)?,
             Action::ScopeNarrow => self.adjust_scope(-count)?,
             Action::Peek => self.open_peek(),
-            Action::Blame if self.pr.is_some() => {
+            Action::Blame | Action::BlameHistory if self.pr.is_some() => {
                 self.notice = Some("blame reads local history — not a pull request's".to_string());
             }
             Action::Blame => self.toggle_blame(),
+            Action::BlameHistory => self.open_line_history(),
             Action::Search => {
                 self.search_query_mut().clear();
                 self.search_input = true;
@@ -1275,6 +1281,7 @@ impl App {
                         self.open_agent_compose(picker.targets, picker.cursor, picker.ctx);
                     }
                     Some(Picker::Agent(_)) => {}
+                    Some(Picker::History(panel)) => self.picker = Some(Picker::History(panel)),
                     None => {}
                 }
             }
@@ -1702,6 +1709,62 @@ impl App {
                 epoch,
             );
         }
+    }
+
+    /// `I`: list the commits behind the line under the cursor, on the
+    /// side its row is blamed on. The panel opens at once; the walk
+    /// fills it in.
+    fn open_line_history(&mut self) {
+        let row = match self.line_at_cursor() {
+            Some(FlatLine::Line(ViewLine::Diff { line, .. })) => Some(line.clone()),
+            _ => None,
+        };
+        let (Some(file), Some(line)) = (self.current_file().cloned(), row) else {
+            self.notice = Some("no line to blame here".to_string());
+            return;
+        };
+        let (path, lineno) = match vcs::blame::source(&self.cmp, &file, &line) {
+            Source::Old(lineno) => (file.old_path.as_ref().unwrap_or(&file.path), lineno),
+            Source::New(lineno) => (&file.path, lineno),
+            Source::NotCommitted => return self.notice_not_committed(),
+        };
+        let title = format!("{}:{lineno}", path.display());
+        let seq = self.blame.next_history_seq();
+        self.picker = Some(Picker::History(HistoryPicker::loading(title, seq)));
+        blame::spawn_line_history(
+            self.events_tx.clone(),
+            self.vcs.root().to_path_buf(),
+            self.cmp.clone(),
+            file,
+            line,
+            seq,
+        );
+    }
+
+    /// The walk's answer. A line only the walk could tell is in no
+    /// commit — the working tree's, under all changes — closes the
+    /// panel with the notice the other such lines get at once.
+    fn on_line_history(&mut self, seq: u64, steps: Option<Vec<LineCommit>>) {
+        let Some(Picker::History(panel)) = &mut self.picker else {
+            return;
+        };
+        if panel.seq != seq {
+            return;
+        }
+        match steps {
+            Some(steps) => {
+                panel.steps = steps;
+                panel.loading = false;
+            }
+            None => {
+                self.picker = None;
+                self.notice_not_committed();
+            }
+        }
+    }
+
+    fn notice_not_committed(&mut self) {
+        self.notice = Some(format!("this line is {}", blame::NOT_COMMITTED));
     }
 
     // --- pull-request integration ---

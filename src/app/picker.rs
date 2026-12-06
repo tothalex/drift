@@ -9,6 +9,8 @@ use crate::forge::date_of;
 use crate::forge::model::PullRequest;
 use crate::vcs::model::{BranchInfo, CommitInfo, Scope, WorktreeInfo, WorktreeStats};
 
+use super::blame::HistoryPicker;
+
 /// The base-branch picker overlay: branch list and its cursor.
 pub struct BasePicker {
     pub branches: Vec<String>,
@@ -555,6 +557,7 @@ pub enum Picker {
     Scope(ScopePicker),
     Pr(PrPicker),
     Agent(AgentPicker),
+    History(HistoryPicker),
 }
 
 impl Picker {
@@ -566,6 +569,7 @@ impl Picker {
             Picker::Scope(picker) => picker.entries.len(),
             Picker::Pr(picker) => picker.rows.len(),
             Picker::Agent(picker) => picker.rows.len(),
+            Picker::History(picker) => picker.steps.len(),
         }
     }
 
@@ -576,6 +580,7 @@ impl Picker {
             Picker::Scope(picker) => picker.cursor,
             Picker::Pr(picker) => picker.cursor,
             Picker::Agent(picker) => picker.cursor,
+            Picker::History(picker) => picker.cursor,
         }
     }
 
@@ -588,6 +593,7 @@ impl Picker {
             Picker::Scope(picker) => &mut picker.cursor,
             Picker::Pr(picker) => &mut picker.cursor,
             Picker::Agent(picker) => &mut picker.cursor,
+            Picker::History(picker) => &mut picker.cursor,
         };
         *cursor = index.min(last);
     }
@@ -630,6 +636,14 @@ impl Picker {
                 .rows
                 .get(index)
                 .map(|(label, _)| label.clone())
+                .unwrap_or_default(),
+            Picker::History(picker) => picker
+                .steps
+                .get(index)
+                .map(|step| {
+                    let commit = &step.commit;
+                    format!("{} {} {}", commit.short_id, commit.author, commit.summary)
+                })
                 .unwrap_or_default(),
         }
     }

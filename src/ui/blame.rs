@@ -2,16 +2,26 @@
 //! and the line-history panel down the right edge.
 
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Rect};
-use ratatui::style::Style;
-use ratatui::text::Span;
-use ratatui::widgets::Paragraph;
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
 use crate::app::App;
-use crate::app::blame::{NOT_COMMITTED, Readout, fit_readout, readout_text};
+use crate::app::blame::{
+    HistoryPicker, NOT_COMMITTED, Readout, fit_readout, history_row, readout_text,
+};
 
 /// Columns kept clear between the header's own text and the readout.
 const READOUT_GAP: u16 = 2;
+/// The history panel's share of the terminal width, and its floor.
+const PANEL_PERCENT: u16 = 45;
+const PANEL_MIN_WIDTH: u16 = 48;
+/// The panel's left margin, matching the pickers' captions.
+const MARGIN: u16 = 3;
+/// Rows the commit list may take before the message below it scrolls
+/// the list instead.
+const LIST_ROWS: usize = 10;
 
 fn now() -> i64 {
     std::time::SystemTime::now()
@@ -42,4 +52,75 @@ pub fn draw_readout(frame: &mut Frame, app: &App, header: Rect, used: u16) {
         Paragraph::new(Span::styled(text, style)).alignment(Alignment::Right),
         area,
     );
+}
+
+/// The line-history panel: the commits behind one line, newest first,
+/// over the whole message of the one under the cursor.
+pub fn draw_history(frame: &mut Frame, app: &App, history: &HistoryPicker) {
+    let screen = frame.area();
+    // The status bar stays visible under the panel.
+    let height = screen.height.saturating_sub(1);
+    let width = (u32::from(screen.width) * u32::from(PANEL_PERCENT) / 100) as u16;
+    let width = width.max(PANEL_MIN_WIDTH).min(screen.width);
+    let panel = Rect {
+        x: screen.x + screen.width - width,
+        y: screen.y,
+        width,
+        height,
+    };
+    let lines = history_lines(app, history, width);
+    let background = Style::default().bg(app.theme.panel_bg);
+    frame.render_widget(Clear, panel);
+    frame.render_widget(Block::new().style(background), panel);
+    let list_height = (lines.len() as u16 + 1).min(panel.height);
+    let [list, detail] =
+        Layout::vertical([Constraint::Length(list_height), Constraint::Min(0)]).areas(panel);
+    frame.render_widget(Paragraph::new(lines), list);
+    // The message wraps inside its own inset, so continuation lines
+    // keep the panel's margin.
+    if let Some(step) = history.steps.get(history.cursor) {
+        let inset = Rect {
+            x: detail.x + MARGIN,
+            width: detail.width.saturating_sub(MARGIN + 1),
+            ..detail
+        };
+        frame.render_widget(
+            Paragraph::new(step.message.as_str()).wrap(Wrap { trim: false }),
+            inset,
+        );
+    }
+}
+
+/// The panel's caption and its commit rows, windowed around the cursor
+/// like the flat pickers.
+fn history_lines(app: &App, history: &HistoryPicker, width: u16) -> Vec<Line<'static>> {
+    let theme = &app.theme;
+    let muted = Style::default().fg(theme.muted);
+    let title = format!("history of {}", history.title);
+    let mut lines = vec![super::picker::caption(app, title)];
+    if history.loading {
+        lines.push(Line::from(Span::styled("   walking the history…", muted)));
+    } else if history.steps.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "   no history for this line",
+            muted,
+        )));
+    }
+    let rows = history.steps.len().min(LIST_ROWS);
+    let offset = history
+        .cursor
+        .saturating_sub(rows / 2)
+        .min(history.steps.len().saturating_sub(rows));
+    let now = now();
+    let room = width.saturating_sub(MARGIN + 1) as usize;
+    for (index, step) in history.steps.iter().enumerate().skip(offset).take(rows) {
+        let mut line = Line::from(format!("   {}", history_row(step, now, room)));
+        if index == history.cursor {
+            line.style = Style::default()
+                .bg(theme.select_bg)
+                .add_modifier(Modifier::BOLD);
+        }
+        lines.push(line);
+    }
+    lines
 }

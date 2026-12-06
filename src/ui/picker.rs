@@ -150,11 +150,15 @@ pub fn draw(frame: &mut Frame, app: &App) {
         draw_board(frame, app, board);
         return;
     }
+    if let Picker::History(history) = picker {
+        super::blame::draw_history(frame, app, history);
+        return;
+    }
 
     // Rows as (label, is the active choice) pairs, picker-agnostic.
     let (title, items, cursor): (&str, Vec<(&str, bool)>, usize) = match picker {
-        // Drawn above; the flat-list path never sees it.
-        Picker::Board(_) => return,
+        // Drawn above; the flat-list path never sees them.
+        Picker::Board(_) | Picker::History(_) => return,
         Picker::Base(picker) => (
             "compare against",
             picker
@@ -231,7 +235,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
 /// The panel caption: what the list is, plus the `/` query when there
 /// is one — with a block cursor while it is still being typed, the
 /// same shape the panes' search prompt has.
-fn caption(app: &App, title: String) -> Line<'static> {
+pub(super) fn caption(app: &App, title: String) -> Line<'static> {
     let theme = &app.theme;
     let mut spans = vec![Span::styled(
         format!("   {title}"),

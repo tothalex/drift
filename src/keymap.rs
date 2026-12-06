@@ -26,6 +26,7 @@ pub enum Action {
     ScopeNarrow,
     Peek,
     Blame,
+    BlameHistory,
     Search,
     NextMatch,
     PrevMatch,
@@ -71,6 +72,7 @@ pub const KEY_DEFAULTS: &[(&str, Action, &[&str])] = &[
     ("scope_narrow", Action::ScopeNarrow, &["]"]),
     ("peek", Action::Peek, &["w"]),
     ("blame", Action::Blame, &["i"]),
+    ("blame_history", Action::BlameHistory, &["I"]),
     ("search", Action::Search, &["/"]),
     ("next_match", Action::NextMatch, &["n"]),
     ("prev_match", Action::PrevMatch, &["N"]),
@@ -228,8 +230,8 @@ const HELP: &[(&[Action], &str)] = &[
     ),
     (&[Action::Peek], "peek the block's new version"),
     (
-        &[Action::Blame],
-        "blame the line under the cursor in the header",
+        &[Action::Blame, Action::BlameHistory],
+        "blame the line in the header / list its history",
     ),
     (
         &[Action::ToggleCollapse],
@@ -350,6 +352,10 @@ mod tests {
         assert_eq!(
             map.action_for(KeyCode::Char('i'), KeyModifiers::NONE),
             Some(Action::Blame)
+        );
+        assert_eq!(
+            map.action_for(KeyCode::Char('I'), KeyModifiers::NONE),
+            Some(Action::BlameHistory)
         );
     }
 
