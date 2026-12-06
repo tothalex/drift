@@ -1259,3 +1259,34 @@ fn a_history_step_opens_as_a_single_commit_review() {
     assert_eq!(row.kind, LineKind::Added);
     assert_eq!(row.content, "BETA");
 }
+
+#[test]
+fn blame_takes_the_diff_attribute_from_the_index_as_gix_does() {
+    let tmp = undiffed_fixture();
+    // The working copy drops the attributes, unstaged: gix's blame
+    // reads them from the index, where `-diff` still stands.
+    write(tmp.path(), ".gitattributes", "");
+    let vcs = detect(tmp.path()).unwrap();
+    let cmp = vcs.comparison(Some("master")).unwrap();
+    let file = changed(vcs.as_ref(), &cmp, "deps.lock");
+    let at = |kind, content| blamed(vcs.as_ref(), &cmp, &file, kind, content);
+    assert_eq!(at(Added, "B"), "unknown");
+    assert_eq!(at(Context, "a"), "unknown");
+}
+
+#[test]
+fn blame_says_nothing_about_a_file_a_diff_driver_calls_binary() {
+    let tmp = undiffed_fixture();
+    let dir = tmp.path();
+    // A driver the attributes name and the config marks binary, with
+    // no textconv: gix diffs its blobs as empty, as it does for `-diff`.
+    git(dir, &["config", "diff.lockfile.binary", "true"]);
+    write(dir, ".gitattributes", "*.lock diff=lockfile\n");
+    git(dir, &["add", ".gitattributes"]);
+    let vcs = detect(dir).unwrap();
+    let cmp = vcs.comparison(Some("master")).unwrap();
+    let file = changed(vcs.as_ref(), &cmp, "deps.lock");
+    let at = |kind, content| blamed(vcs.as_ref(), &cmp, &file, kind, content);
+    assert_eq!(at(Added, "B"), "unknown");
+    assert_eq!(at(Context, "a"), "unknown");
+}

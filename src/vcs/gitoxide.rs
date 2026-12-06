@@ -162,15 +162,18 @@ impl GixVcs {
         }
     }
 
-    /// Whether `.gitattributes` unsets `diff` for `path` (`-diff`, or
-    /// the `binary` macro).
-    fn diff_unset(&self, path: &Path) -> bool {
+    /// Whether the attributes keep gix from diffing `path` as text:
+    /// `diff` unset (`-diff`, or the `binary` macro), or set to a driver
+    /// the config marks binary. Read from the index alone, as gix's
+    /// blame reads them: a working copy that says otherwise does not
+    /// change what gix will diff.
+    fn never_diffed_as_text(&self, path: &Path) -> bool {
         let Ok(index) = self.repo.index_or_empty() else {
             return false;
         };
         let Ok(mut stack) = self.repo.attributes_only(
             &index,
-            gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
+            gix::worktree::stack::state::attributes::Source::IdMapping,
         ) else {
             return false;
         };
@@ -179,25 +182,39 @@ impl GixVcs {
             return false;
         };
         platform.matching_attributes(&mut outcome);
-        outcome
-            .iter_selected()
-            .next()
-            .is_some_and(|found| found.assignment.state.is_unset())
+        let Some(found) = outcome.iter_selected().next() else {
+            return false;
+        };
+        let state = found.assignment.state;
+        state.is_unset() || state.as_bstr().is_some_and(|name| self.binary_driver(name))
+    }
+
+    /// Whether the config marks the diff driver `name` binary and gives
+    /// it no textconv: gix then diffs its blobs as empty. The key is
+    /// built, not parsed — the name comes from `.gitattributes`.
+    fn binary_driver(&self, name: &gix::bstr::BStr) -> bool {
+        let config = self.repo.config_snapshot();
+        let key = |value_name| gix::config::KeyRef {
+            section_name: "diff",
+            subsection_name: Some(name),
+            value_name,
+        };
+        config.boolean(key("binary")) == Some(true) && config.string(key("textconv")).is_none()
     }
 
     /// Blame `path` as of `rev` — the whole file, or only the given
     /// 1-based lines, which ends the walk at the last commit that wrote
     /// one of them. Renames are followed, as `git blame` does. `None`
-    /// for what gix will not diff as text — binary content, a path with
-    /// `diff` unset: it then loses track of the lines instead of
-    /// refusing.
+    /// for what gix will not diff as text — binary content, a path whose
+    /// attributes rule it out: it then loses track of the lines instead
+    /// of refusing.
     fn blame_at(
         &self,
         rev: &RevisionId,
         path: &Path,
         lines: Option<&[u32]>,
     ) -> Option<gix::blame::Outcome> {
-        if self.diff_unset(path) || is_binary(self.blob_at(rev, path).as_deref()) {
+        if self.never_diffed_as_text(path) || is_binary(self.blob_at(rev, path).as_deref()) {
             return None;
         }
         let id = gix::ObjectId::from_hex(rev.0.as_bytes()).ok()?;
