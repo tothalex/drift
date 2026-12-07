@@ -1,5 +1,5 @@
 //! Versions of the external CLIs drift shells out to (`gh`, `glab`,
-//! `herdr`, `tmux`, `cmux`), probed once per process and parsed
+//! `herdr`, `tmux`, `cmux`, `rex`), probed once per process and parsed
 //! tolerantly. drift never checks a version up front — the happy path
 //! costs nothing — a version only explains a call the CLI just
 //! rejected, and fills `drift doctor`.
@@ -21,6 +21,7 @@ pub const TOOLS: &[(&str, Option<Floor>)] = &[
     ("herdr", Some((0, 7, 5))),
     ("tmux", None),
     ("cmux", None),
+    ("rex", None),
 ];
 
 /// A probed CLI version. Comparisons use the numeric triple; `raw`
@@ -70,8 +71,8 @@ fn leading_number(part: &str) -> Option<u32> {
 
 /// The version `program` reports, probed at most once per process —
 /// including the misses, so a broken tool is not re-run on every
-/// failure. `program` may be a configured path; the version flag is
-/// chosen by basename (tmux only knows `-V`).
+/// failure. `program` may be a configured path; the version argument
+/// is chosen by basename.
 pub fn version_of(program: &str) -> Option<CliVersion> {
     type Probed = HashMap<String, Option<CliVersion>>;
     static CACHE: Mutex<Option<Probed>> = Mutex::new(None);
@@ -80,13 +81,8 @@ pub fn version_of(program: &str) -> Option<CliVersion> {
     if let Some(known) = cache.get(program) {
         return known.clone();
     }
-    let flag = if basename(program) == "tmux" {
-        "-V"
-    } else {
-        "--version"
-    };
     let probed = std::process::Command::new(program)
-        .arg(flag)
+        .arg(version_arg(program))
         .stdin(std::process::Stdio::null())
         .output()
         .ok()
@@ -98,6 +94,16 @@ pub fn version_of(program: &str) -> Option<CliVersion> {
         });
     cache.insert(program.to_string(), probed.clone());
     probed
+}
+
+/// What makes `program` print its version: tmux only knows `-V`, and
+/// rex has a `version` command where the others take a flag.
+fn version_arg(program: &str) -> &'static str {
+    match basename(program) {
+        "tmux" => "-V",
+        "rex" => "version",
+        _ => "--version",
+    }
 }
 
 /// Whether a failed invocation is the CLI rejecting the command shape
@@ -178,10 +184,28 @@ mod tests {
             parsed("herdr 0.8.0-preview.2026-08-04-d78e3d3b5126"),
             (0, 8, 0)
         );
+        // rex prints its version first, then a commit hash on the next line.
+        assert_eq!(
+            parsed("rex 0.1.0-preview.21\ncommit: 202b1b3fc0219883112258a8d0f9f95e2d47daa9"),
+            (0, 1, 0)
+        );
+        assert_eq!(parsed("rex 1.0.1"), (1, 0, 1));
         // Only the major is required.
         assert_eq!(parsed("tool 7"), (7, 0, 0));
         assert!(CliVersion::parse("no digits here").is_none());
         assert!(CliVersion::parse("").is_none());
+    }
+
+    /// tmux only knows `-V`, and rex has a `version` command instead of
+    /// a flag; a configured path is judged by its basename.
+    #[test]
+    fn the_version_argument_follows_the_tool() {
+        assert_eq!(version_arg("gh"), "--version");
+        assert_eq!(version_arg("/opt/homebrew/bin/tmux"), "-V");
+        assert_eq!(
+            version_arg("/Users/me/Library/Application Support/Rex Server.app/Contents/MacOS/rex"),
+            "version"
+        );
     }
 
     #[test]

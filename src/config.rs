@@ -105,7 +105,7 @@ impl ForgeSection {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AgentSection {
-    /// "auto" | "herdr" | "tmux" | "cmux" | "off" — auto uses the
+    /// "auto" | "herdr" | "tmux" | "cmux" | "rex" | "off" — auto uses the
     /// session drift runs inside; naming one forces it from outside.
     #[serde(default)]
     backend: Option<String>,
@@ -470,14 +470,14 @@ pub fn default_toml() -> String {
          # viewed_sync = true       # mirror x onto GitHub's Viewed\n\n\
          # Send the current line or visual selection to an AI agent pane\n\
          # (the s key): the prompt you type lands in a running claude/\n\
-         # codex/… CLI in a sibling pane of the herdr, tmux or cmux\n\
+         # codex/… CLI in a sibling pane of the herdr, tmux, cmux or rex\n\
          # session drift runs inside; naming a backend forces it from\n\
          # any terminal (cmux answers only its own surfaces). In the\n\
          # template, {input} is the typed\n\
          # prompt; {file} (absolute path), {relfile} (repo-relative),\n\
          # {lines}, {start}, {end} and {code} describe the selection.\n\
          # [agent]\n\
-         # backend = \"auto\"         # auto | herdr | tmux | cmux | off\n\
+         # backend = \"auto\"         # auto | herdr | tmux | cmux | rex | off\n\
          # target = \"\"              # pin an agent name or pane id\n\
          # submit = true            # press enter after inserting\n\
          # template = \"{input}\\n\\n{file}:{lines}\\n```\\n{code}\\n```\"\n\n\

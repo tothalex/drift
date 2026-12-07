@@ -13,6 +13,7 @@
 
 mod cmux;
 mod herdr;
+mod rex;
 mod session;
 mod tmux;
 
@@ -75,6 +76,7 @@ pub enum Backend {
     Herdr,
     Tmux,
     Cmux,
+    Rex,
 }
 
 /// One registered backend: its config name, how to tell drift is
@@ -99,7 +101,9 @@ struct BackendDef {
 /// by whatever a pane starts: a multiplexer running inside cmux still
 /// sees `CMUX_SURFACE_ID`, so cmux ranks below both, or drift would aim
 /// at the cmux surface holding the whole session instead of the pane
-/// beside it. Between the two multiplexers herdr wins: its native agent
+/// beside it. Rex is a terminal like cmux — a multiplexer started in
+/// one of its panes still sees `REX_BLOCK` — so it ranks below both
+/// too. Between the two multiplexers herdr wins: its native agent
 /// tracking is the richer bridge wherever both would match.
 const BACKENDS: &[BackendDef] = &[
     BackendDef {
@@ -122,6 +126,13 @@ const BACKENDS: &[BackendDef] = &[
         host_process: "cmux",
         inside_env: cmux::INSIDE_ENV,
         make: cmux::make,
+    },
+    BackendDef {
+        name: "rex",
+        backend: Backend::Rex,
+        host_process: "rex",
+        inside_env: rex::INSIDE_ENV,
+        make: rex::make,
     },
 ];
 
@@ -171,6 +182,13 @@ pub fn cmux_cli_path() -> String {
     cmux::cli_path()
 }
 
+/// The Rex CLI the Rex backend would run, for `drift doctor` — the one
+/// bundled with the server inside a Rex terminal, the bare name
+/// elsewhere.
+pub fn rex_cli_path() -> String {
+    rex::cli_path()
+}
+
 /// The session drift is a pane of, from the process that owns it.
 ///
 /// An environment marker outlives the pane it names: a terminal opened
@@ -201,15 +219,22 @@ fn backend_of(pid: u32, tree: &HashMap<u32, (u32, &str)>) -> Option<&'static Bac
 }
 
 /// pid → (parent, process basename), from `ps -A -o pid=,ppid=,comm=`.
+/// The command is the rest of the row: a path may hold spaces, and its
+/// basename is the name only when the whole of it is read.
 fn parse_ancestry(processes: &str) -> HashMap<u32, (u32, &str)> {
     processes
         .lines()
         .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let pid = fields.next()?.parse().ok()?;
-            let parent = fields.next()?.parse().ok()?;
-            let command = fields.next()?;
-            Some((pid, (parent, command.rsplit('/').next().unwrap_or(command))))
+            let (pid, rest) = line.trim_start().split_once(char::is_whitespace)?;
+            let (parent, command) = rest.trim_start().split_once(char::is_whitespace)?;
+            let command = command.trim();
+            Some((
+                pid.parse().ok()?,
+                (
+                    parent.parse().ok()?,
+                    command.rsplit('/').next().unwrap_or(command),
+                ),
+            ))
         })
         .collect()
 }
@@ -393,10 +418,12 @@ mod tests {
         assert_eq!(Backend::parse(Some("herdr")).unwrap(), Backend::Herdr);
         assert_eq!(Backend::parse(Some("tmux")).unwrap(), Backend::Tmux);
         assert_eq!(Backend::parse(Some("cmux")).unwrap(), Backend::Cmux);
+        assert_eq!(Backend::parse(Some("rex")).unwrap(), Backend::Rex);
         let err = Backend::parse(Some("zellij")).unwrap_err().to_string();
         assert!(err.contains("\"herdr\""), "{err}");
         assert!(err.contains("\"tmux\""), "{err}");
         assert!(err.contains("\"cmux\""), "{err}");
+        assert!(err.contains("\"rex\""), "{err}");
         assert!(err.contains("'zellij'"), "{err}");
     }
 
@@ -454,6 +481,39 @@ mod tests {
             backend_of(3001, &tree).map(|def| def.backend),
             Some(Backend::Tmux)
         );
+    }
+
+    #[test]
+    fn a_rex_pane_resolves_through_the_server_that_owns_it() {
+        let rex = format!("{PROCESSES}\n{REX_PROCESSES}");
+        let tree = parse_ancestry(&rex);
+        assert_eq!(
+            backend_of(6003, &tree).map(|def| def.backend),
+            Some(Backend::Rex)
+        );
+        // tmux started from that pane: the panes beside drift are tmux's.
+        let nested = format!("{rex}\n 7000  6002 tmux\n 7001  7000 -fish\n 7002  7001 drift");
+        assert_eq!(
+            backend_of(7002, &parse_ancestry(&nested)).map(|def| def.backend),
+            Some(Backend::Tmux)
+        );
+    }
+
+    /// A Rex pane. The server sits under "Application Support", so its
+    /// path holds spaces; the pane's shell hangs off it through `login`.
+    const REX_PROCESSES: &str = "\
+ 6000     1 /Users/me/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex
+ 6001  6000 /usr/bin/login
+ 6002  6001 -fish
+ 6003  6002 drift";
+
+    /// The command is the rest of the row, not its next word.
+    #[test]
+    fn a_command_path_with_spaces_keeps_its_basename() {
+        let tree = parse_ancestry(REX_PROCESSES);
+        assert_eq!(tree.get(&6000), Some(&(1, "rex")));
+        assert_eq!(tree.get(&6001), Some(&(6000, "login")));
+        assert_eq!(tree.get(&6002), Some(&(6001, "-fish")));
     }
 
     #[test]

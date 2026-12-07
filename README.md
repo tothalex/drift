@@ -387,27 +387,29 @@ session — there drift also sees each agent's live idle/working state:
 ![sending a selection from drift to a claude agent pane in herdr](assets/agent-herdr.gif)
 
 This works through [herdr], a terminal workspace manager for AI coding
-agents — or through plain tmux, or [cmux]. In herdr, drift finds every
-agent pane automatically, with its live idle/working state. In tmux and
-cmux, agent panes are recognized by their running process (claude,
-codex, aider, …) with the same closest-first targeting; neither can say
-whether an agent is idle or working. Auto-detection takes the innermost
-session drift runs inside — herdr or tmux ahead of the cmux surface
-holding them — and `backend = "tmux"` forces one from anywhere (cmux
-excepted: its socket answers only its own surfaces unless you widen
-`socketControlMode`). An agent split in drift's own tab wins outright —
-the drift-beside-claude layout never shows a picker. Otherwise one
-agent pane and the prompt goes straight there; several and a picker
-asks (closest first, each row saying where its agent is — "this tab",
-or its workspace and tab names — and preselecting the last one used).
+agents — or through plain tmux, [cmux], or [Rex]. In herdr, drift finds
+every agent pane automatically, with its live idle/working state. In
+tmux, cmux and Rex, agent panes are recognized by their running process
+(claude, codex, aider, …) with the same closest-first targeting. tmux
+and cmux cannot say whether an agent is idle or working; Rex can, for
+agents that report their state to it — Claude Code does. Auto-detection
+takes the innermost session drift runs inside — herdr or tmux ahead of
+the cmux surface or Rex terminal holding them — and `backend = "tmux"`
+forces one from anywhere (cmux excepted: its socket answers only its own
+surfaces unless you widen `socketControlMode`). An agent split in
+drift's own tab wins outright — the drift-beside-claude layout never
+shows a picker. Otherwise one agent pane and the prompt goes straight
+there; several and a picker asks (closest first, each row saying where
+its agent is — "this tab", or its workspace and tab names, in Rex its
+session and working directory — and preselecting the last one used).
 Inside the compose box `↑`/`↓` re-aim the prompt at another session at
-any point — the title follows. The choice sticks: once a prompt has
-gone to a session, later sends aim there directly until that pane goes
-away. The `[agent]` config section can pin a target for good:
+any point — the title follows. The choice sticks: once a prompt has gone
+to a session, later sends aim there directly until that pane goes away.
+The `[agent]` config section can pin a target for good:
 
 ```toml
 [agent]
-# backend = "auto"    # auto | herdr | tmux | cmux | off — naming one
+# backend = "auto"    # auto | herdr | tmux | cmux | rex | off — naming one
 #                     # forces it from outside that session too
 # target = "claude"   # pin an agent name or pane id; empty = auto-pick
 # submit = true       # false: stage the prompt in the agent's input
@@ -431,6 +433,7 @@ to paste into a bug report.
 
 [herdr]: https://herdr.dev
 [cmux]: https://cmux.com
+[Rex]: https://www.superlogical.com/rex
 
 ## Configuration
 

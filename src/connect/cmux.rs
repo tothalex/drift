@@ -75,7 +75,9 @@ impl Bridge for Cmux {
 
     fn send(&self, target_id: &str, text: &str, submit: bool) -> Result<()> {
         if !submit {
-            bail!("cmux always submits a pasted prompt; agent.submit = false needs herdr or tmux");
+            bail!(
+                "cmux always submits a pasted prompt; agent.submit = false needs herdr, tmux or rex"
+            );
         }
         let params = serde_json::json!({ "surface_id": target_id, "text": text }).to_string();
         run_cli(&self.cli, &["rpc", "terminal.paste", &params])?;
