@@ -14,7 +14,7 @@ use ratatui::widgets::Paragraph;
 use crate::app::App;
 use crate::keymap::Action;
 use crate::lang::lang_name;
-use crate::ui::{CODE_GUTTER, diff_view, header_style};
+use crate::ui::{code_gutter, diff_view, header_style};
 
 pub fn draw(frame: &mut Frame, app: &App, header: Rect, content: Rect) {
     let Some(peek) = app.peek() else { return };
@@ -58,7 +58,9 @@ pub fn draw(frame: &mut Frame, app: &App, header: Rect, content: Rect) {
         (peek.cursor.saturating_sub(block_start) as usize).min(lines.len().saturating_sub(1));
     let height = content.height as usize;
     let width = content.width as usize;
-    let gutter = CODE_GUTTER as usize;
+    let last = block_start + lines.len().saturating_sub(1) as u32;
+    let gutter = code_gutter(last) as usize;
+    let limit = diff_view::visible_chars(width, height);
 
     let build = |i: usize| {
         let line = &lines[i];
@@ -70,9 +72,12 @@ pub fn draw(frame: &mut Frame, app: &App, header: Rect, content: Rect) {
         let bar = if line.changed { "▎" } else { " " };
         let mut parts = vec![
             Span::styled(bar.to_string(), accent),
-            Span::styled(format!("{:>4} ", block_start + i as u32), accent),
+            Span::styled(
+                diff_view::gutter_number(Some(block_start + i as u32), gutter),
+                accent,
+            ),
         ];
-        parts.extend(diff_view::render_content(
+        parts.extend(diff_view::render_clipped(
             theme,
             lang,
             &line.content,
@@ -81,6 +86,7 @@ pub fn draw(frame: &mut Frame, app: &App, header: Rect, content: Rect) {
             Color::Reset,
             None,
             None,
+            limit,
         ));
         let mut row = Line::from(parts);
         if i == cursor {

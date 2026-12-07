@@ -2,9 +2,11 @@
 //! language registry (`crate::lang`) prescribes and walks the tree for
 //! the blocks enclosing a change.
 
+use std::ops::ControlFlow;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
-use tree_sitter::{Node, Parser, Tree};
+use tree_sitter::{Node, ParseOptions, ParseState, Parser, Tree};
 
 use crate::lang::{LangSpec, spec_for};
 
@@ -18,14 +20,40 @@ pub struct TsResolver<'a> {
     line_starts: Vec<usize>,
 }
 
+/// A parse still running after this long is abandoned. The tree buys
+/// block scoping and colors, never correctness — the file falls back to
+/// the plain hunk view — and an input the grammar chokes on must not
+/// hold a worker (or the peek, which parses on the UI thread).
+pub const PARSE_BUDGET: Duration = Duration::from_millis(500);
+
+/// Parse `source` with `parser` as configured, giving up at `budget`.
+pub(super) fn parse_within(parser: &mut Parser, source: &str, budget: Duration) -> Option<Tree> {
+    let deadline = Instant::now() + budget;
+    let bytes = source.as_bytes();
+    let mut over = |_: &ParseState| match Instant::now() >= deadline {
+        true => ControlFlow::Break(()),
+        false => ControlFlow::Continue(()),
+    };
+    parser.parse_with_options(
+        &mut |offset, _| &bytes[offset.min(bytes.len())..],
+        None,
+        Some(ParseOptions::new().progress_callback(&mut over)),
+    )
+}
+
 impl<'a> TsResolver<'a> {
-    /// `None` when the extension is unknown or parsing is impossible —
-    /// callers fall back to plain hunk sections.
+    /// `None` when the extension is unknown, parsing is impossible, or
+    /// it outran [`PARSE_BUDGET`] — callers fall back to plain hunk
+    /// sections.
     pub fn new(path: &Path, source: &'a str) -> Option<Self> {
+        TsResolver::within(path, source, PARSE_BUDGET)
+    }
+
+    pub(super) fn within(path: &Path, source: &'a str, budget: Duration) -> Option<Self> {
         let spec = spec_for(path)?;
         let mut parser = Parser::new();
         parser.set_language(&spec.language()).ok()?;
-        let tree = parser.parse(source, None)?;
+        let tree = parse_within(&mut parser, source, budget)?;
 
         let mut line_starts = vec![0];
         line_starts.extend(source.match_indices('\n').map(|(i, _)| i + 1));
@@ -237,6 +265,14 @@ fn beta() -> u32 {
 
     fn resolver<'a>(src: &'a str, file: &str) -> TsResolver<'a> {
         TsResolver::new(Path::new(file), src).expect("resolver")
+    }
+
+    #[test]
+    fn a_parse_past_its_budget_is_abandoned() {
+        let source = RUST_SRC.repeat(20_000);
+        let path = Path::new("x.rs");
+        assert!(TsResolver::within(path, &source, Duration::ZERO).is_none());
+        assert!(TsResolver::within(path, &source, Duration::from_secs(60)).is_some());
     }
 
     #[test]

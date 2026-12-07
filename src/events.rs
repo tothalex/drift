@@ -28,11 +28,13 @@ pub struct Scan {
 
 pub enum AppEvent {
     Input(crossterm::event::Event),
-    /// A background-computed view; stale generations are discarded.
+    /// A background-computed view, or why the shown file has none. It
+    /// carries the cache stamp it was asked at; stale ones are
+    /// discarded.
     ViewReady {
-        generation: u64,
-        index: usize,
-        view: FileView,
+        stamp: u64,
+        path: PathBuf,
+        result: Result<FileView, String>,
     },
     /// A debounced batch from the filesystem watcher: repo-relative paths
     /// that changed (already filtered against the VCS ignore rules), and

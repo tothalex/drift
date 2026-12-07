@@ -270,11 +270,24 @@
       binary is not required.</p>
       <p>Long lines wrap at the pane edge (vim-style, hanging behind the
       gutter) instead of clipping. Wrapping is display-only: motions,
-      visual mode, yanks and send-to-agent operate on real lines. In the
+      visual mode, yanks and send-to-agent operate on real lines. A line
+      longer than the whole pane can show stops there, with a count of
+      what's left (<code>… +87,046 bytes</code>). In the
       file tree, a name clipped by a narrow pane shows its full path in
       a tooltip under the cursor; the <a href="#keys">review board</a>
       answers a clipped commit summary or branch name the same way, and
       an expanded row widens the panel to fit the summaries it holds.</p>
+      <p>Huge files wait for you instead of holding up the review. A
+      file over 16 MB, a diff past 20,000 lines, or a file that looks
+      minified (a line over 20,000 bytes among lines averaging over
+      500) shows a one-line note in place of its diff —
+      <kbd>o</kbd> loads it anyway. A source over 1 MB, or one whose
+      parse takes longer than half a second, falls back to plain hunks.
+      Views are computed on background threads, the files around the
+      tree cursor ahead of time; one that takes longer than a moment
+      says <code>loading…</code> and arrives when it's done. Scanning
+      the working tree works the same way — at launch, on
+      <kbd>r</kbd>, and when you switch scope, base or worktree.</p>
       <p>Generated files — lockfiles (<code>Cargo.lock</code>,
       <code>package-lock.json</code>, <code>go.sum</code>, …), minified
       bundles, protobuf and <code>*.generated.*</code> output — recede in
@@ -299,7 +312,7 @@
         <tr><td>d / u</td><td>Jump 15 lines (also PageDown / PageUp).</td></tr>
         <tr><td>g / G</td><td>Jump to top / bottom; <code>10G</code> goes to line 10.</td></tr>
         <tr><td>H / L</td><td>Previous / next file, skipping reviewed and generated ones.</td></tr>
-        <tr><td>o</td><td>Open / close a folder (also Enter, Space).</td></tr>
+        <tr><td>o</td><td>Open / close a folder (also Enter, Space). On a file withheld as too large or minified, load it.</td></tr>
         <tr><td>t</td><td>Show / hide the file tree.</td></tr>
         <tr><td>f</td><td>Switch the tree between review groups — code, tests, docs, config, dependencies, generated, each over its own directory tree with its review progress — and plain directories. Starts grouped; see <a href="#config-tree"><code>[tree]</code></a>.</td></tr>
         <tr><td>&gt; / &lt;</td><td>Resize the panes (or drag the divider).</td></tr>

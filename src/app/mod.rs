@@ -8,6 +8,7 @@
 pub mod code_view;
 pub mod commit;
 pub mod compose;
+pub mod handoff;
 pub mod panes;
 pub mod peek;
 pub mod picker;
@@ -15,6 +16,7 @@ pub mod pr;
 pub mod review;
 pub mod tree_nav;
 pub mod view_cache;
+pub mod view_loader;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -30,6 +32,7 @@ use crossterm::event::{
 use ratatui::DefaultTerminal;
 use ratatui::layout::Position;
 
+use crate::app::handoff::Handoff;
 use crate::config::{Config, PickerSize};
 use crate::connect::{self, AgentTarget, SendContext};
 use crate::events::{
@@ -40,10 +43,11 @@ use crate::forge::model::{Anchor, ComposeTarget, PrData, PrDetail, PullRequest, 
 use crate::forge::{self, Forge, ForgeConfig, ForgeError};
 use crate::group;
 use crate::keymap::{Action, Keymap};
+use crate::processor::budget;
 use crate::processor::view::{FileView, FlatLine, ViewLine, char_to_byte};
 use crate::theme::Theme;
 use crate::tree::{FileTree, Layout};
-use crate::ui::CODE_GUTTER;
+use crate::ui::code_gutter;
 use crate::vcs::model::{
     ChangedFile, CommitDetail, CommitInfo, Comparison, FileDiff, LineKind, RevisionId, Scope,
     WorktreeStats,
@@ -63,6 +67,7 @@ use pr::PrSession;
 use review::{Review, Stamp};
 use tree_nav::TreeNav;
 use view_cache::ViewCache;
+use view_loader::{Context, Fetched, Request, ViewLoader};
 
 /// Which pane the cursor keys act on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +82,30 @@ pub enum Pane {
 /// reachable as a comparison base.
 const BRANCH_ROWS: usize = 50;
 
+/// How long opening a file waits for its view before the pane says
+/// "loading…" instead. Ordinary files compute well inside it and
+/// appear without that flash; anything slower must not hold a
+/// keystroke hostage.
+const VIEW_WAIT: Duration = Duration::from_millis(30);
+
+/// How many files past the tree cursor, and before it, are kept warm.
+/// Enough that stepping through a review always lands on a computed
+/// view, without computing a changeset nobody will read end to end.
+const PREFETCH_AHEAD: usize = 12;
+const PREFETCH_BEHIND: usize = 4;
+
+/// Background events handled per frame at most, so a flood of them can
+/// never starve the screen.
+const EVENTS_PER_FRAME: usize = 256;
+
+/// How long a reload waits for its status scan before the panes say
+/// "scanning changes…" instead. A repository of ordinary size answers
+/// well inside it, and the new list simply appears.
+const SCAN_WAIT: Duration = Duration::from_millis(50);
+
+/// The status bar while a manual refresh scans.
+const REFRESHING: &str = "refreshing…";
+
 /// Live-reload bookkeeping: paths the watcher flagged since the last
 /// applied refresh (their views are stale), whether git metadata moved
 /// (the comparison itself may be stale), and the background status-scan
@@ -90,6 +119,13 @@ struct ScanState {
     inflight: bool,
     /// Events arrived while a scan was running: go again when it lands.
     rescan_needed: bool,
+    /// The scan in flight brings a whole new file list — the launch
+    /// one, or the comparison the reviewer just switched to: its result
+    /// is installed from scratch rather than merged into what is shown.
+    list_pending: bool,
+    /// The scan in flight is a manual refresh: every view recomputes,
+    /// not only the ones the watcher flagged.
+    full: bool,
 }
 
 impl ScanState {
@@ -99,6 +135,8 @@ impl ScanState {
         self.inflight = false;
         self.rescan_needed = false;
         self.meta_pending = false;
+        self.list_pending = false;
+        self.full = false;
         self.dirty_paths.clear();
     }
 
@@ -192,9 +230,10 @@ pub struct App {
     /// Event channel shared by the input thread and prefetch workers.
     events_tx: Sender<AppEvent>,
     events_rx: Receiver<AppEvent>,
-    /// Bumped whenever cached views become stale; prefetch results from
-    /// older generations are discarded on arrival.
-    generation: u64,
+    /// The workers that compute views off this thread.
+    loader: ViewLoader,
+    /// The shown file, while its view is still being computed.
+    loading: Option<PathBuf>,
     /// Live-reload bookkeeping: what the watcher flagged and where the
     /// background status scan stands.
     scan: ScanState,
@@ -285,10 +324,29 @@ pub struct App {
 }
 
 impl App {
+    /// An app with its changes loaded: the status scan runs here, before
+    /// this returns.
     pub fn new(vcs: Box<dyn Vcs>, base_override: Option<&str>, config: Config) -> Result<App> {
+        let mut app = App::build(vcs, base_override, config)?;
+        app.reload_now()?;
+        Ok(app)
+    }
+
+    /// An app whose changes load in the background, for a launch that
+    /// never waits on a large repository: past [`SCAN_WAIT`] the first
+    /// frame goes up without the file list, and the panes say so until
+    /// it arrives.
+    pub fn start(vcs: Box<dyn Vcs>, base_override: Option<&str>, config: Config) -> Result<App> {
+        let mut app = App::build(vcs, base_override, config)?;
+        app.reload()?;
+        Ok(app)
+    }
+
+    fn build(vcs: Box<dyn Vcs>, base_override: Option<&str>, config: Config) -> Result<App> {
         let cmp = vcs.comparison(base_override)?;
         let (events_tx, events_rx) = channel();
-        let mut app = App {
+        let loader = ViewLoader::spawn(vcs.root().to_path_buf(), events_tx.clone());
+        let app = App {
             vcs,
             cmp,
             keymap: config.keymap,
@@ -316,7 +374,8 @@ impl App {
             notice: None,
             events_tx,
             events_rx,
-            generation: 0,
+            loader,
+            loading: None,
             scan: ScanState::default(),
             forge_config: config.forge,
             forge: None,
@@ -354,7 +413,6 @@ impl App {
             generated: HashSet::new(),
             quit: false,
         };
-        app.reload()?;
         Ok(app)
     }
 
@@ -368,6 +426,21 @@ impl App {
         self.current
             .and_then(|i| self.files.get(i))
             .and_then(|f| self.cache.get(&f.path))
+    }
+
+    /// The shown file's view is still being computed. Judged by path:
+    /// the file that was awaited may have left the changeset since.
+    pub fn view_loading(&self) -> bool {
+        self.current_view().is_none()
+            && self
+                .current_file()
+                .is_some_and(|file| self.loading.as_deref() == Some(file.path.as_path()))
+    }
+
+    /// The file list of the comparison on screen hasn't arrived yet. A
+    /// pull request brings its own list, whatever scan is still out.
+    pub fn scanning(&self) -> bool {
+        self.scan.list_pending && self.pr.is_none()
     }
 
     pub fn help_open(&self) -> bool {
@@ -632,14 +705,20 @@ impl App {
     /// the shown file's path and the new-side line under the cursor.
     fn current_anchor(&self) -> (Option<PathBuf>, Option<u32>) {
         let path = self.current_file().map(|f| f.path.clone());
-        let lineno = self
-            .current_view()
-            .and_then(|view| view.lineno_at(self.code.cursor));
+        let lineno = match self.current_view() {
+            Some(view) => view.lineno_at(self.code.cursor),
+            // Still computing: where the cursor was headed.
+            None => self.code.pending_anchor,
+        };
         (path, lineno)
     }
 
     /// Called by the renderer once geometry is known.
     pub fn apply_pending_center(&mut self) {
+        // No rows to center on while the view is still computing.
+        if self.current_view().is_none() {
+            return;
+        }
         let viewport = self.code_viewport();
         let len = self.view_len();
         self.code.apply_pending_center(viewport, len);
@@ -664,96 +743,148 @@ impl App {
         if self.update_check {
             crate::update::spawn_launch_check(self.events_tx.clone());
         }
+        // One frame per input event, so every key and click is handled
+        // against the frame the user saw; background results that piled
+        // up meanwhile share a frame, and one that changes nothing on
+        // screen — a view for a file that isn't shown — costs none.
+        let mut redraw = true;
+        let mut held: Option<AppEvent> = None;
         while !self.quit {
-            self.update_lang_prompt();
-            terminal.draw(|frame| crate::ui::draw(frame, self))?;
-            let result = match self.events_rx.recv()? {
-                AppEvent::Input(Event::Key(key)) if key.kind == KeyEventKind::Press => {
-                    self.handle_key(key)
+            if std::mem::take(&mut redraw) {
+                self.update_lang_prompt();
+                terminal.draw(|frame| crate::ui::draw(frame, self))?;
+            }
+            let mut event = Some(match held.take() {
+                Some(event) => event,
+                None => self.events_rx.recv()?,
+            });
+            let mut handled = 0;
+            while let Some(now) = event.take() {
+                redraw |= self.dispatch(now);
+                handled += 1;
+                if handled == EVENTS_PER_FRAME {
+                    break;
                 }
-                AppEvent::Input(Event::Mouse(mouse)) => self.handle_mouse(mouse),
-                AppEvent::Input(_) => Ok(()), // resize etc. — redraw on next loop
-                AppEvent::ViewReady {
-                    generation,
-                    index,
-                    view,
-                } => {
-                    // The generation guard also means `index` still refers
-                    // to the files list the prefetch was started with.
-                    if generation == self.generation
-                        && let Some(file) = self.files.get(index)
-                    {
-                        self.cache.insert_if_absent(file.path.clone(), view);
-                    }
-                    Ok(())
+                match self.events_rx.try_recv() {
+                    Ok(input @ AppEvent::Input(_)) => held = Some(input),
+                    Ok(next) => event = Some(next),
+                    Err(_) => {}
                 }
-                AppEvent::FsChanged { paths, meta } => {
-                    self.on_fs_changed(paths, meta);
-                    Ok(())
-                }
-                AppEvent::BoardAgentsReady { seq, agents } => {
-                    self.on_board_agents(seq, agents);
-                    Ok(())
-                }
-                AppEvent::BoardStatsReady { seq, row, stats } => {
-                    self.on_board_stats(seq, row, stats);
-                    Ok(())
-                }
-                AppEvent::StatusReady { seq, result } => self.on_status_ready(seq, result),
-                AppEvent::PrListReady { seq, result } => {
-                    self.on_pr_list_ready(seq, result);
-                    Ok(())
-                }
-                AppEvent::PrReady { seq, result } => self.on_pr_ready(seq, result),
-                AppEvent::PrPosted { seq, result } => self.on_pr_posted(seq, result),
-                AppEvent::ViewedSynced {
-                    seq,
-                    path,
-                    viewed,
-                    result,
-                } => {
-                    self.on_viewed_synced(seq, path, viewed, result);
-                    Ok(())
-                }
-                AppEvent::LangProgress(line) => {
-                    self.notice = Some(line);
-                    Ok(())
-                }
-                AppEvent::LangInstalled { name, result } => self.on_lang_installed(name, result),
-                AppEvent::PrFetched { number, result } => self.on_pr_fetched(number, result),
-                AppEvent::UpdateAvailable { version } => {
-                    // Never clobber a notice in use — loading states,
-                    // errors and prompts all matter more.
-                    if self.notice.is_none() {
-                        self.notice = Some(format!("drift {version} is out — run: drift update"));
-                    }
-                    Ok(())
-                }
-                AppEvent::Tick => {
-                    if self.forge_request.is_some() {
-                        self.spinner = self.spinner.wrapping_add(1);
-                    } else {
-                        // The wait ended: let the ticker thread die.
-                        self.spinner_running.store(false, Ordering::Relaxed);
-                    }
-                    Ok(())
-                }
-            };
-            // After startup, failures (e.g. git during a rebase) surface in
-            // the status bar instead of exiting the app.
-            if let Err(err) = result {
-                self.notice = Some(format!("error: {err:#}"));
             }
             // Editor launches run here, not in the key handler: the
             // terminal must be handed over and re-initialized around them.
             if let Some((path, line)) = self.pending_editor.take() {
                 self.open_editor(terminal, &path, line);
+                redraw = true;
             }
         }
         if self.keyboard_enhanced {
             pop_keyboard_enhancement();
         }
         Ok(())
+    }
+
+    /// Handle one event; whether the screen may have changed.
+    fn dispatch(&mut self, event: AppEvent) -> bool {
+        let result = match event {
+            AppEvent::Input(Event::Key(key)) if key.kind == KeyEventKind::Press => {
+                self.handle_key(key)
+            }
+            AppEvent::Input(Event::Mouse(mouse)) => self.handle_mouse(mouse),
+            AppEvent::Input(_) => Ok(()), // resize etc. — redraw on next loop
+            AppEvent::ViewReady {
+                stamp,
+                path,
+                result,
+            } => return self.on_view_ready(stamp, path, result),
+            AppEvent::FsChanged { paths, meta } => {
+                self.on_fs_changed(paths, meta);
+                Ok(())
+            }
+            AppEvent::BoardAgentsReady { seq, agents } => {
+                self.on_board_agents(seq, agents);
+                Ok(())
+            }
+            AppEvent::BoardStatsReady { seq, row, stats } => {
+                self.on_board_stats(seq, row, stats);
+                Ok(())
+            }
+            AppEvent::StatusReady { seq, result } => self.on_status_ready(seq, result),
+            AppEvent::PrListReady { seq, result } => {
+                self.on_pr_list_ready(seq, result);
+                Ok(())
+            }
+            AppEvent::PrReady { seq, result } => self.on_pr_ready(seq, result),
+            AppEvent::PrPosted { seq, result } => self.on_pr_posted(seq, result),
+            AppEvent::ViewedSynced {
+                seq,
+                path,
+                viewed,
+                result,
+            } => {
+                self.on_viewed_synced(seq, path, viewed, result);
+                Ok(())
+            }
+            AppEvent::LangProgress(line) => {
+                self.notice = Some(line);
+                Ok(())
+            }
+            AppEvent::LangInstalled { name, result } => self.on_lang_installed(name, result),
+            AppEvent::PrFetched { number, result } => self.on_pr_fetched(number, result),
+            AppEvent::UpdateAvailable { version } => {
+                // Never clobber a notice in use — loading states,
+                // errors and prompts all matter more.
+                if self.notice.is_none() {
+                    self.notice = Some(format!("drift {version} is out — run: drift update"));
+                }
+                Ok(())
+            }
+            AppEvent::Tick => {
+                if self.forge_request.is_some() {
+                    self.spinner = self.spinner.wrapping_add(1);
+                } else {
+                    // The wait ended: let the ticker thread die.
+                    self.spinner_running.store(false, Ordering::Relaxed);
+                }
+                Ok(())
+            }
+        };
+        // After startup, failures (e.g. git during a rebase) surface in
+        // the status bar instead of exiting the app.
+        if let Err(err) = result {
+            self.notice = Some(format!("error: {err:#}"));
+        }
+        true
+    }
+
+    /// A view computed in the background landed. Only the shown file's
+    /// is worth a frame; the rest just wait in the cache.
+    fn on_view_ready(
+        &mut self,
+        stamp: u64,
+        path: PathBuf,
+        result: Result<FileView, String>,
+    ) -> bool {
+        if !self.cache.accepts(stamp, &path) {
+            return false; // computed from a state that is gone
+        }
+        let shown = self.current_file().map(|file| file.path.clone());
+        let is_shown = shown.as_deref() == Some(path.as_path());
+        match result {
+            Ok(view) => self.cache.insert(path, view, shown.as_deref()),
+            // A failure is news only for the file being waited on; any
+            // other computes again, and says why, when it is opened.
+            Err(err) if is_shown && self.cache.get(&path).is_none() => {
+                self.notice = Some(format!("error: {err}"));
+            }
+            Err(_) => {}
+        }
+        if is_shown {
+            self.loading = None;
+            let anchor = self.code.pending_anchor.take();
+            self.reanchor_cursor(anchor);
+        }
+        is_shown
     }
 
     /// Suspend the TUI, run the editor on the file, and restore. The
@@ -914,7 +1045,11 @@ impl App {
             Action::FocusCode => self.focus = Pane::Code,
             Action::NextFile => self.move_file(count)?,
             Action::PrevFile => self.move_file(-count)?,
-            Action::ToggleDir => self.nav.toggle_dir(),
+            Action::ToggleDir => {
+                if !self.load_withheld()? {
+                    self.nav.toggle_dir();
+                }
+            }
             Action::GroupFiles => self.toggle_grouping()?,
             Action::CursorDown => self.move_focused(count)?,
             Action::CursorUp => self.move_focused(-count)?,
@@ -1067,10 +1202,26 @@ impl App {
             self.notice = Some("no line to peek at".to_string());
             return;
         };
+        // The peek parses on this thread, and a source past the parse
+        // budget wouldn't be parsed for its own view either.
+        let too_large = |bytes: u64| bytes > budget::MAX_PARSE_BYTES as u64;
+        if self.pr.is_none()
+            && self
+                .vcs
+                .content_size(&self.cmp, &file)
+                .is_some_and(too_large)
+        {
+            self.notice = Some("file too large to peek into".to_string());
+            return;
+        }
         let Some((diff, source)) = self.peek_sources(&file) else {
             self.notice = Some("no new-side content to peek at".to_string());
             return;
         };
+        if too_large(source.len() as u64) {
+            self.notice = Some("file too large to peek into".to_string());
+            return;
+        }
         match crate::processor::peek::peek(&file.path, &source, &diff, line) {
             Some(view) => self.peek = Some(Peek::new(view, line)),
             None => self.notice = Some("no enclosing block here".to_string()),
@@ -1500,7 +1651,7 @@ impl App {
         if let Some(scope) = scope {
             self.cmp.scope = scope;
         }
-        self.generation += 1;
+        self.cache.bump();
         self.reload()
     }
 
@@ -1562,10 +1713,13 @@ impl App {
                     path.to_path_buf(),
                     Arc::clone(&self.watcher_alive),
                 );
+                // The workers read the old worktree: a fresh pool on
+                // the new root, the old one winding down as it drops.
+                self.loader = ViewLoader::spawn(path.to_path_buf(), self.events_tx.clone());
                 self.vcs = vcs;
             }
             self.cmp = cmp;
-            self.generation += 1;
+            self.cache.bump();
         }
         if let Some(scope) = scope {
             self.cmp.scope = scope;
@@ -1861,8 +2015,11 @@ impl App {
         if let Some(index) = self.current {
             self.ensure_view(index)?;
         }
-        let last = self.view_len().saturating_sub(1);
-        self.code.cursor = self.code.cursor.min(last);
+        // Still computing: the cursor is clamped when the view lands.
+        if self.current_view().is_some() {
+            let last = self.view_len().saturating_sub(1);
+            self.code.cursor = self.code.cursor.min(last);
+        }
         Ok(())
     }
 
@@ -2734,12 +2891,60 @@ impl App {
 
     /// Full reload: comparison stays, files and views recompute. Review
     /// checks survive (they're keyed by path) unless their file changed.
+    ///
+    /// The scan runs off this thread and is waited on for [`SCAN_WAIT`].
+    /// Past that the list on screen comes down — it belongs to a
+    /// comparison that isn't the one being shown any more — and the new
+    /// one lands as an event, the keys alive meanwhile.
     fn reload(&mut self) -> Result<()> {
-        // A manual reload supersedes any in-flight live refresh.
+        self.reload_within(SCAN_WAIT)
+    }
+
+    fn reload_within(&mut self, wait: Duration) -> Result<()> {
+        // No thread but this one can read the repository.
+        if !self.loader.available() {
+            return self.reload_now();
+        }
+        // A reload supersedes any in-flight live refresh.
+        self.scan.cancel();
+        self.scan.list_pending = true;
+        let waiting = Handoff::watched();
+        let seq = self.start_status_scan(Some(Arc::clone(&waiting)));
+        match waiting.wait(wait) {
+            Some(result) => self.on_status_ready(seq, result),
+            None => {
+                self.clear_files();
+                Ok(())
+            }
+        }
+    }
+
+    /// [`Self::reload`] with the scan run here, before this returns.
+    fn reload_now(&mut self) -> Result<()> {
         self.scan.cancel();
         let files = self.vcs.changed_files(&self.cmp)?;
-        self.set_local_files(files);
+        self.install_files(files)?;
         self.verify_checks();
+        Ok(())
+    }
+
+    /// Nothing to show: the list being scanned for replaces all of it.
+    fn clear_files(&mut self) {
+        self.files.clear();
+        self.generated.clear();
+        self.scoped_commit = None;
+        self.rebuild_tree();
+        self.current = None;
+        self.loading = None;
+        self.code.reset_for_new_view();
+        self.cache.reset();
+        self.loader.prefetch(Vec::new());
+    }
+
+    /// Start over on a freshly scanned file list: a new tree, the cursor
+    /// on its first file, no view carried over.
+    fn install_files(&mut self, files: Vec<ChangedFile>) -> Result<()> {
+        self.set_local_files(files);
         self.rebuild_tree();
         self.current = None;
         self.code.reset_for_new_view();
@@ -2839,17 +3044,20 @@ impl App {
     /// Manual refresh (`r`): recompute all files and views, but keep the
     /// reviewer's place — unlike [`Self::reload`], which starts over
     /// (new comparison, new PR, leaving a session).
+    /// The scan runs off this thread, like a live one; what sets it
+    /// apart is that nothing cached survives it. Until it lands the
+    /// review on screen stays usable as it is.
     fn refresh(&mut self) -> Result<()> {
+        // A scan for a whole new list, or an earlier refresh still
+        // running, already loads everything; starting over would only
+        // throw its work away.
+        if self.scan.inflight && (self.scan.list_pending || self.scan.full) {
+            return Ok(());
+        }
         self.scan.cancel();
-        let files = self.vcs.changed_files(&self.cmp)?;
-        let (current_path, lineno) = self.current_anchor();
-        self.set_local_files(files);
-        self.verify_checks();
-        self.nav
-            .rebuild_preserving(self.build_tree(), self.tree_viewport());
-        self.cache.reset();
-        self.restore_place(current_path, lineno)?;
-        self.start_prefetch();
+        self.scan.full = true;
+        self.notice = Some(REFRESHING.to_string());
+        self.start_status_scan(None);
         Ok(())
     }
 
@@ -2874,15 +3082,18 @@ impl App {
     /// in the freshly computed view. Selections spanned content that may
     /// be gone; they never survive a re-anchor.
     fn reanchor_cursor(&mut self, lineno: Option<u32>) {
-        if let Some(view) = self.current_view() {
-            let last = view.flat_len().saturating_sub(1);
-            self.code.cursor = lineno
-                .and_then(|lineno| view.row_of_lineno(lineno))
-                .unwrap_or(self.code.cursor)
-                .min(last);
-            self.code.select_anchor = None;
-            self.code.mouse_sel = None;
-        }
+        let Some(view) = self.current_view() else {
+            // Still computing: anchor when the view lands.
+            self.code.pending_anchor = lineno;
+            return;
+        };
+        let last = view.flat_len().saturating_sub(1);
+        self.code.cursor = lineno
+            .and_then(|lineno| view.row_of_lineno(lineno))
+            .unwrap_or(self.code.cursor)
+            .min(last);
+        self.code.select_anchor = None;
+        self.code.mouse_sel = None;
     }
 
     // --- live reload ---
@@ -2900,14 +3111,16 @@ impl App {
         if self.scan.inflight {
             self.scan.rescan_needed = true;
         } else {
-            self.start_status_scan();
+            self.start_status_scan(None);
         }
     }
 
-    /// Scan the working tree off the main thread; the result comes back
-    /// as [`AppEvent::StatusReady`]. When git metadata moved the
-    /// comparison is re-resolved too (commits, branch switches, rebases).
-    fn start_status_scan(&mut self) {
+    /// Scan the working tree off the main thread. The result goes to
+    /// `waiting` while somebody still is, and otherwise comes back as
+    /// [`AppEvent::StatusReady`], carrying the sequence number returned
+    /// here. When git metadata moved the comparison is re-resolved too
+    /// (commits, branch switches, rebases).
+    fn start_status_scan(&mut self, waiting: Option<Arc<Handoff<Result<Scan, String>>>>) -> u64 {
         self.scan.inflight = true;
         let seq = self.scan.next_seq();
         let refresh_cmp = std::mem::take(&mut self.scan.meta_pending);
@@ -2917,8 +3130,15 @@ impl App {
         let tx = self.events_tx.clone();
         std::thread::spawn(move || {
             let result = scan_status(&root, cmp, refresh_cmp, checks);
-            let _ = tx.send(AppEvent::StatusReady { seq, result });
+            let unclaimed = match waiting {
+                Some(waiting) => waiting.settle(result),
+                None => Some(result),
+            };
+            if let Some(result) = unclaimed {
+                let _ = tx.send(AppEvent::StatusReady { seq, result });
+            }
         });
+        seq
     }
 
     fn on_status_ready(&mut self, seq: u64, result: Result<Scan, String>) -> Result<()> {
@@ -2930,19 +3150,37 @@ impl App {
             // list now; the reload on leaving covers what changed.
             self.scan.inflight = false;
             self.scan.rescan_needed = false;
+            self.scan.list_pending = false;
+            self.scan.full = false;
             return Ok(());
         }
         self.scan.inflight = false;
+        let list_pending = std::mem::take(&mut self.scan.list_pending);
+        let full = std::mem::take(&mut self.scan.full);
         match result {
+            Ok(scan) if list_pending => {
+                self.cmp = scan.cmp;
+                self.scan.dirty_paths.clear();
+                self.install_files(scan.files)?;
+                self.drop_stale_checks(scan.stale);
+            }
             Ok(scan) => {
                 self.cmp = scan.cmp;
+                if full && self.notice.as_deref() == Some(REFRESHING) {
+                    self.notice = None;
+                }
                 self.drop_stale_checks(scan.stale);
-                self.apply_refresh(scan.files)?;
+                self.apply_refresh(scan.files, full)?;
+            }
+            Err(err) if list_pending => {
+                // What is on screen is another comparison's list.
+                self.clear_files();
+                self.notice = Some(format!("cannot read changes: {err}"));
             }
             Err(err) => self.notice = Some(format!("refresh failed: {err}")),
         }
         if std::mem::take(&mut self.scan.rescan_needed) {
-            self.start_status_scan();
+            self.start_status_scan(None);
         }
         Ok(())
     }
@@ -2950,13 +3188,16 @@ impl App {
     /// Apply a background scan without losing the user's place: the tree
     /// keeps its cursor and collapsed dirs (matched by path), the shown
     /// file stays shown, and its cursor re-anchors by line number.
-    fn apply_refresh(&mut self, files: Vec<ChangedFile>) -> Result<()> {
+    fn apply_refresh(&mut self, files: Vec<ChangedFile>, full: bool) -> Result<()> {
         // Anchor before anything moves.
         let (current_path, anchor) = self.current_anchor();
         self.set_local_files(files);
         self.nav
             .rebuild_preserving(self.build_tree(), self.tree_viewport());
         let dirty = std::mem::take(&mut self.scan.dirty_paths);
+        if full {
+            self.cache.reset();
+        }
         for path in &dirty {
             self.cache.remove(path);
         }
@@ -2966,13 +3207,20 @@ impl App {
             .as_ref()
             .and_then(|p| self.files.iter().position(|f| f.path == *p));
         match (self.current, &current_path) {
-            // The shown file changed on disk: recompute it now (one file,
-            // milliseconds) and put the cursor back on the same line.
-            (Some(index), Some(path)) if dirty.contains(path) => {
+            // The shown file changed on disk (or everything recomputes):
+            // ask for it again and put the cursor back on the same line.
+            (Some(index), Some(path)) if full || dirty.contains(path) => {
                 self.ensure_view(index)?;
                 self.reanchor_cursor(anchor);
             }
-            (Some(_), _) => {} // untouched: the cached view is still valid
+            // Untouched: the cached view is still valid, or still on its
+            // way. Only a view that is neither gets asked for again.
+            (Some(index), _) => {
+                if self.current_view().is_none() && !self.view_loading() {
+                    self.ensure_view(index)?;
+                    self.reanchor_cursor(anchor);
+                }
+            }
             (None, _) => {
                 // The shown file left the changeset; fall back to the
                 // file under the tree cursor.
@@ -2984,75 +3232,55 @@ impl App {
         Ok(())
     }
 
-    /// Precompute views on background threads so navigation always hits a
-    /// warm cache. Only files without a cached view are computed — under
-    /// live reload most views survive a refresh, so this stays cheap.
-    /// Work is interleaved across a small pool (worker k takes the k-th,
-    /// k+N-th, … missing file) so the files near the top — where the
-    /// cursor starts — warm first. Each worker opens its own repository
-    /// handle; results stream in through the event channel and are
-    /// discarded if the generation moved on.
+    /// Keep the views around the tree cursor warm, so stepping through
+    /// the review lands on computed ones: the files just past the cursor
+    /// first, then the few before it. Whatever was queued for an earlier
+    /// position is dropped — the queue is the whole plan.
     fn start_prefetch(&mut self) {
-        self.generation += 1;
-        let missing: Vec<usize> = (0..self.files.len())
-            .filter(|&i| self.cache.get(&self.files[i].path).is_none())
+        let context = self.view_context();
+        let requests = self
+            .prefetch_window()
+            .into_iter()
+            .filter(|&index| self.cache.get(&self.files[index].path).is_none())
+            .map(|index| self.view_request(index, &context))
             .collect();
-        if missing.is_empty() {
-            return;
-        }
-        let generation = self.generation;
-        let workers = std::thread::available_parallelism()
-            .map_or(1, |n| n.get() / 2)
-            .clamp(1, 8)
-            .min(missing.len());
-        let root = self.vcs.root().to_path_buf();
-        let files = Arc::new(self.files.clone());
-        let missing = Arc::new(missing);
-        let options = self.cache.options();
-        // In a PR session the workers compute from the shared PR data
-        // instead of the working tree.
-        let session = self
-            .pr
-            .as_ref()
-            .map(|s| (Arc::clone(&s.data), Arc::new(s.collapsed.clone())));
-        for worker in 0..workers {
-            let root = root.clone();
-            let cmp = self.cmp.clone();
-            let files = Arc::clone(&files);
-            let missing = Arc::clone(&missing);
-            let session = session.clone();
-            let tx = self.events_tx.clone();
-            std::thread::spawn(move || {
-                let Ok(vcs) = vcs::detect(&root) else {
-                    return;
-                };
-                let mut nth = worker;
-                while nth < missing.len() {
-                    let index = missing[nth];
-                    let view = match &session {
-                        Some((data, collapsed)) => Ok(pr::compute(
-                            data,
-                            collapsed,
-                            &files[index],
-                            vcs.as_ref(),
-                            options,
-                        )),
-                        None => view_cache::compute(&files[index], vcs.as_ref(), &cmp, options),
-                    };
-                    if let Ok(view) = view
-                        && tx
-                            .send(AppEvent::ViewReady {
-                                generation,
-                                index,
-                                view,
-                            })
-                            .is_err()
-                    {
-                        return; // app is gone
-                    }
-                    nth += workers;
-                }
-            });
+        self.loader.prefetch(requests);
+    }
+
+    /// File indices near the tree cursor, in the order they should
+    /// warm. Collapsed folders hide their files from navigation, and so
+    /// from here.
+    fn prefetch_window(&self) -> Vec<usize> {
+        let tree = &self.nav.tree;
+        let cursor = self.nav.cursor;
+        let files = |rows: &mut dyn Iterator<Item = usize>, take: usize| -> Vec<usize> {
+            rows.filter_map(|row| tree.file_at(row))
+                .filter(|&index| Some(index) != self.current && index < self.files.len())
+                .take(take)
+                .collect()
+        };
+        let mut window = files(&mut (cursor..tree.visible_len()), PREFETCH_AHEAD);
+        window.extend(files(&mut (0..cursor).rev(), PREFETCH_BEHIND));
+        window
+    }
+
+    fn view_context(&self) -> Arc<Context> {
+        Arc::new(Context {
+            cmp: self.cmp.clone(),
+            session: self
+                .pr
+                .as_ref()
+                .map(|session| (Arc::clone(&session.data), session.collapsed.clone())),
+        })
+    }
+
+    fn view_request(&self, index: usize, context: &Arc<Context>) -> Request {
+        let file = self.files[index].clone();
+        Request {
+            stamp: self.cache.stamp(),
+            options: self.cache.options_for(&file.path),
+            file,
+            context: Arc::clone(context),
         }
     }
 
@@ -3067,36 +3295,76 @@ impl App {
         }
         self.current = Some(index);
         self.code.reset_for_new_view();
-        self.ensure_view(index)
+        let shown = self.ensure_view(index);
+        self.start_prefetch();
+        shown
     }
 
+    /// Have the file's view in the cache, or on its way there: a worker
+    /// computes it, this thread waits [`VIEW_WAIT`] for the result, and
+    /// past that the pane shows "loading…" until it lands as an event.
     fn ensure_view(&mut self, index: usize) -> Result<()> {
         let Some(file) = self.files.get(index) else {
             return Ok(());
         };
-        if let Some(session) = &self.pr {
-            if self.cache.get(&file.path).is_none() {
-                let view = pr::compute(
-                    &session.data,
-                    &session.collapsed,
-                    file,
-                    self.vcs.as_ref(),
-                    self.cache.options(),
-                );
-                self.cache.insert_if_absent(file.path.clone(), view);
-            }
+        let path = file.path.clone();
+        self.loading = None;
+        self.cache.touch(&path);
+        if self.cache.get(&path).is_some() {
             return Ok(());
         }
-        self.cache.ensure(file, self.vcs.as_ref(), &self.cmp)?;
+        let request = self.view_request(index, &self.view_context());
+        let view = match self.loader.fetch(request, VIEW_WAIT) {
+            Fetched::Ready(result) => result.map_err(anyhow::Error::msg)?,
+            Fetched::Pending => {
+                self.loading = Some(path);
+                return Ok(());
+            }
+            Fetched::Unavailable => self.compute_view(index)?,
+        };
+        self.cache.insert(path.clone(), view, Some(&path));
         Ok(())
+    }
+
+    /// Compute the file's view on this thread — what remains when no
+    /// worker could open the repository.
+    fn compute_view(&self, index: usize) -> Result<FileView> {
+        let file = &self.files[index];
+        let options = self.cache.options_for(&file.path);
+        match &self.pr {
+            Some(session) => Ok(pr::compute(
+                &session.data,
+                &session.collapsed,
+                file,
+                self.vcs.as_ref(),
+                options,
+            )),
+            None => view_cache::compute(file, self.vcs.as_ref(), &self.cmp, options),
+        }
+    }
+
+    /// `o` on a withheld file: load it in full, size budgets or not.
+    /// Whether there was one to load — the key toggles folders otherwise.
+    fn load_withheld(&mut self) -> Result<bool> {
+        let Some(index) = self.current else {
+            return Ok(false);
+        };
+        if !matches!(self.current_view(), Some(FileView::Deferred(_)))
+            || self.nav.selected_file() != Some(index)
+        {
+            return Ok(false);
+        }
+        let path = self.files[index].path.clone();
+        self.cache.load_in_full(&path);
+        self.code.reset_for_new_view();
+        self.ensure_view(index)?;
+        Ok(true)
     }
 
     /// Options changed: recompute the visible view, keep the cursor on
     /// the same line, and re-warm the rest in the background.
     fn reload_current_view(&mut self) -> Result<()> {
-        let lineno = self
-            .current_view()
-            .and_then(|view| view.lineno_at(self.code.cursor));
+        let (_, lineno) = self.current_anchor();
         self.cache.clear_views();
         self.code.select_anchor = None;
         if let Some(index) = self.current {
@@ -3368,8 +3636,9 @@ impl App {
         let row = position.y.saturating_sub(area.y) as usize;
         let map = &self.code.row_map;
         let (line, start) = map.get(row).or(map.last()).copied().unwrap_or((0, 0));
-        let ch = start.saturating_sub(CODE_GUTTER as usize)
-            + position.x.saturating_sub(area.x + CODE_GUTTER) as usize;
+        let gutter = code_gutter(self.current_view().map_or(0, FileView::max_lineno));
+        let ch = start.saturating_sub(gutter as usize)
+            + position.x.saturating_sub(area.x + gutter) as usize;
         (line.min(self.view_len().saturating_sub(1)), ch)
     }
 
@@ -3516,6 +3785,13 @@ fn editor_command(template: &str, path: &Path, line: u32) -> Option<std::process
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::processor::view::Deferred;
+    use crate::vcs::model::{DiffLine, FileStatus, Hunk};
+
+    /// What the stress cases may take, unoptimized, on a loaded machine.
+    /// They finish in a fraction of it; the quadratic paths they guard
+    /// against overshoot it by orders of magnitude.
+    const STRESS_BUDGET_SECS: u64 = 20;
 
     /// A worktree on `main` whose repo also has a `feature` branch: the
     /// live comparison reads HEAD, a branch comparison that branch's tip.
@@ -3593,6 +3869,396 @@ mod tests {
         let root = app.canonical_root();
         app.switch_worktree(&root, None).unwrap();
         assert!(app.review.contains(Path::new("src/live.rs")));
+    }
+
+    /// A review of `files` files that each show the same added `lines`.
+    /// No repository is at its root, so views compute on the calling
+    /// thread and the tests see every one of them deterministically.
+    struct StressVcs {
+        files: usize,
+        lines: Vec<String>,
+    }
+    impl Vcs for StressVcs {
+        fn root(&self) -> &Path {
+            Path::new("/nonexistent/stress")
+        }
+        fn comparison(&self, base: Option<&str>) -> Result<Comparison, vcs::VcsError> {
+            TwoBranchVcs.comparison(base)
+        }
+        fn changed_files(&self, _cmp: &Comparison) -> Result<Vec<ChangedFile>, vcs::VcsError> {
+            Ok((0..self.files)
+                .map(|n| ChangedFile {
+                    status: FileStatus::Added,
+                    path: PathBuf::from(format!("data/part{:03}/file{n:05}.txt", n / 50)),
+                    old_path: None,
+                })
+                .collect())
+        }
+        fn file_diff(
+            &self,
+            _cmp: &Comparison,
+            _file: &ChangedFile,
+        ) -> Result<FileDiff, vcs::VcsError> {
+            let lines = self
+                .lines
+                .iter()
+                .zip(1..)
+                .map(|(content, lineno)| DiffLine {
+                    kind: LineKind::Added,
+                    old_lineno: None,
+                    new_lineno: Some(lineno),
+                    content: content.clone(),
+                })
+                .collect();
+            Ok(FileDiff::Text {
+                hunks: vec![Hunk {
+                    old_range: (0, 0),
+                    new_range: (1, self.lines.len() as u32),
+                    header: String::new(),
+                    lines,
+                }],
+            })
+        }
+        fn file_at_ancestor(&self, _cmp: &Comparison, _file: &ChangedFile) -> Option<String> {
+            None
+        }
+        fn commits(&self, _cmp: &Comparison) -> Result<Vec<CommitInfo>, vcs::VcsError> {
+            Ok(Vec::new())
+        }
+        fn unignored(&self, paths: Vec<PathBuf>) -> Vec<PathBuf> {
+            paths
+        }
+    }
+
+    fn stress_app(files: usize, lines: Vec<String>) -> App {
+        let config = crate::config::load_at(Path::new("/nonexistent/config.toml")).unwrap();
+        App::new(Box::new(StressVcs { files, lines }), None, config).unwrap()
+    }
+
+    fn press(app: &mut App, key: char) {
+        app.handle_key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE))
+            .unwrap();
+    }
+
+    /// Draw one frame and return the text on it.
+    fn frame(app: &mut App) -> String {
+        let backend = ratatui::backend::TestBackend::new(160, 48);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        buffer.content().iter().map(|cell| cell.symbol()).collect()
+    }
+
+    #[test]
+    fn the_help_overlay_shows_every_description_whole() {
+        let mut app = stress_app(1, vec!["one line".to_string()]);
+        press(&mut app, '?');
+        let shown = frame(&mut app);
+        for (_, description) in app.keymap.help_rows() {
+            assert!(shown.contains(description), "clipped: {description}");
+        }
+    }
+
+    #[test]
+    fn line_numbers_past_four_digits_keep_the_code_in_one_column() {
+        let lines = (0..10_050).map(|n| format!("row {n}")).collect();
+        let mut app = stress_app(1, lines);
+        // A first frame, as there always is before a key: it is what
+        // places the cursor in a newly shown view.
+        frame(&mut app);
+        press(&mut app, 'l');
+        press(&mut app, 'G');
+        let shown = frame(&mut app);
+        // One gutter for the whole view: the last row's five digits and
+        // an earlier row's alike, the text starting in the same column.
+        assert!(shown.contains("▎10050 row 10049"));
+        assert!(shown.contains("▎10020 row 10019"));
+        press(&mut app, 'g');
+        assert!(frame(&mut app).contains("▎    1 row 0"));
+    }
+
+    #[test]
+    fn a_large_review_warms_only_the_files_near_the_cursor() {
+        let mut app = stress_app(5_000, vec!["one line".to_string()]);
+        let window = app.prefetch_window();
+        assert_eq!(window.len(), PREFETCH_AHEAD);
+        assert!(!window.contains(&app.current.unwrap()));
+
+        // Further in, the files just left stay warm too — and that is
+        // all, however long the list.
+        for _ in 0..20 {
+            press(&mut app, 'j');
+        }
+        let current = app.current.unwrap();
+        let window = app.prefetch_window();
+        assert_eq!(window.len(), PREFETCH_AHEAD + PREFETCH_BEHIND);
+        assert!(!window.contains(&current));
+        let (ahead, behind) = window.split_at(PREFETCH_AHEAD);
+        assert!(ahead.iter().all(|&index| index > current));
+        assert!(behind.iter().all(|&index| index < current));
+    }
+
+    #[test]
+    fn stepping_through_ten_thousand_files_stays_within_its_time_budget() {
+        let started = std::time::Instant::now();
+        let mut app = stress_app(10_000, vec!["one line".to_string()]);
+        frame(&mut app);
+        for _ in 0..200 {
+            press(&mut app, 'j');
+            frame(&mut app);
+        }
+        press(&mut app, 'G');
+        assert!(frame(&mut app).contains("file09999.txt"));
+        assert!(started.elapsed() < Duration::from_secs(STRESS_BUDGET_SECS));
+    }
+
+    #[test]
+    fn a_minified_file_waits_for_the_key_then_draws_within_its_time_budget() {
+        let minified = "var a=1;".repeat(250_000);
+        let mut app = stress_app(1, vec![minified]);
+        assert!(matches!(
+            app.current_view(),
+            Some(FileView::Deferred(Deferred::LongLine(2_000_000)))
+        ));
+        assert!(frame(&mut app).contains("looks minified"));
+
+        let started = std::time::Instant::now();
+        press(&mut app, 'o');
+        assert!(matches!(
+            app.current_view(),
+            Some(FileView::Sections { .. })
+        ));
+        for _ in 0..20 {
+            assert!(frame(&mut app).contains("var a=1;var a=1;"));
+        }
+        assert!(started.elapsed() < Duration::from_secs(STRESS_BUDGET_SECS));
+    }
+
+    #[test]
+    fn a_view_that_lands_late_shows_only_if_it_is_still_awaited() {
+        let lines = (1..=60).map(|n| format!("line {n}")).collect();
+        let mut app = stress_app(3, lines);
+        let index = app.current.unwrap();
+        let shown = app.files[index].path.clone();
+        let other = (index + 1) % app.files.len();
+
+        // As if the worker outlasted the wait: nothing to show yet, and
+        // the line the cursor was headed for remembered.
+        let view = app.compute_view(index).unwrap();
+        let elsewhere = app.compute_view(other).unwrap();
+        app.cache.clear_views();
+        app.loading = Some(shown.clone());
+        app.reanchor_cursor(Some(40));
+        assert!(app.view_loading());
+        assert!(frame(&mut app).contains("loading…"));
+
+        let stamp = app.cache.stamp();
+        // A view for a file that isn't on screen costs no frame…
+        let path = app.files[other].path.clone();
+        assert!(!app.on_view_ready(stamp, path.clone(), Ok(elsewhere)));
+        assert!(app.cache.get(&path).is_some());
+        // …one computed before the options changed is dropped…
+        assert!(!app.on_view_ready(stamp - 1, shown.clone(), Ok(FileView::Binary)));
+        assert!(app.view_loading());
+        // …and the awaited one lands with the cursor where it was going.
+        assert!(app.on_view_ready(stamp, shown, Ok(view)));
+        assert!(!app.view_loading());
+        assert_eq!(app.current_anchor().1, Some(40));
+    }
+
+    /// As if a reload's scan outlasted the wait: the list on screen is
+    /// down, and the new one is expected under the returned sequence.
+    fn reload_still_scanning(app: &mut App) -> u64 {
+        app.scan.cancel();
+        app.scan.list_pending = true;
+        app.scan.inflight = true;
+        let seq = app.scan.next_seq();
+        app.clear_files();
+        seq
+    }
+
+    #[test]
+    fn a_list_that_lands_late_fills_panes_the_reload_had_emptied() {
+        let mut app = stress_app(3, vec!["one line".to_string()]);
+        let files = app.files.clone();
+        let scan = |app: &App, files: &[ChangedFile]| Scan {
+            cmp: app.cmp.clone(),
+            files: files.to_vec(),
+            stale: Vec::new(),
+        };
+
+        let seq = reload_still_scanning(&mut app);
+        assert!(app.scanning());
+        let shown = frame(&mut app);
+        assert!(shown.contains("scanning changes…"));
+        assert!(!shown.contains("file00000.txt"));
+        // Keys land on an empty review meanwhile, a refresh included:
+        // the scan under way already brings everything.
+        for key in ['j', 'k', 'l', 'r'] {
+            press(&mut app, key);
+        }
+        assert_eq!(app.scan.seq, seq);
+
+        // A scan the reload superseded is not the list being awaited.
+        let superseded = scan(&app, &files[..1]);
+        app.on_status_ready(seq - 1, Ok(superseded)).unwrap();
+        assert!(app.scanning());
+
+        let awaited = scan(&app, &files);
+        app.on_status_ready(seq, Ok(awaited)).unwrap();
+        assert!(!app.scanning());
+        assert_eq!(app.files.len(), 3);
+        assert!(frame(&mut app).contains("one line"));
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_read_takes_the_old_one_off_the_screen() {
+        let mut app = stress_app(3, vec!["one line".to_string()]);
+        app.scan.cancel();
+        app.scan.list_pending = true;
+        let seq = app.scan.next_seq();
+
+        app.on_status_ready(seq, Err("no such repository".to_string()))
+            .unwrap();
+        assert!(!app.scanning());
+        assert_eq!(
+            app.notice(),
+            Some("cannot read changes: no such repository")
+        );
+        let shown = frame(&mut app);
+        assert!(shown.contains("no changes"));
+        assert!(!shown.contains("file00000.txt"));
+    }
+
+    /// Far more than a scan of the fixture takes; only one that never
+    /// lands reaches it.
+    const PATIENCE: Duration = Duration::from_secs(60);
+
+    fn git(dir: &Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("failed to run git");
+        assert!(output.status.success(), "git {args:?} failed");
+    }
+
+    /// A repository on disk — the scan thread opens its own handle, so
+    /// only a real one takes a reload off this thread. On `feature`,
+    /// one commit past `master`, with an uncommitted edit and an
+    /// untracked file.
+    fn repo_on_disk() -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let write = |file: &str, content: &str| std::fs::write(dir.join(file), content).unwrap();
+        git(dir, &["init", "-q", "-b", "master"]);
+        git(dir, &["config", "user.email", "t@t.co"]);
+        git(dir, &["config", "user.name", "T"]);
+        git(dir, &["config", "commit.gpgsign", "false"]);
+        write("committed.txt", "one\n");
+        write("edited.txt", "one\n");
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-qm", "initial"]);
+        git(dir, &["checkout", "-qb", "feature"]);
+        write("committed.txt", "one\ntwo\n");
+        git(dir, &["commit", "-qam", "committed work"]);
+        write("edited.txt", "one\nuncommitted\n");
+        write("untracked.txt", "new\n");
+        tmp
+    }
+
+    /// An app on the repository whose list hasn't been asked for yet.
+    fn app_on_disk(dir: &Path) -> App {
+        let config = crate::config::load_at(Path::new("/nonexistent/config.toml")).unwrap();
+        App::build(vcs::detect(dir).unwrap(), Some("master"), config).unwrap()
+    }
+
+    /// The list on screen once the one being scanned for is in.
+    fn settled_list(app: &mut App) -> Vec<String> {
+        while app.scanning() {
+            let event = app.events_rx.recv_timeout(PATIENCE).unwrap();
+            app.dispatch(event);
+        }
+        app.files
+            .iter()
+            .map(|file| file.path.display().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_reload_brings_the_same_list_however_long_its_scan_takes() {
+        let tmp = repo_on_disk();
+        // Waited out, the list comes straight back; not waited for at
+        // all, it arrives as an event.
+        for wait in [PATIENCE, Duration::ZERO] {
+            let mut app = app_on_disk(tmp.path());
+            app.reload_within(wait).unwrap();
+            assert_eq!(
+                settled_list(&mut app),
+                ["committed.txt", "edited.txt", "untracked.txt"]
+            );
+
+            app.cmp.scope = Scope::Uncommitted;
+            app.reload_within(wait).unwrap();
+            assert_eq!(settled_list(&mut app), ["edited.txt", "untracked.txt"]);
+            assert_eq!(app.current_file().unwrap().path, Path::new("edited.txt"));
+        }
+    }
+
+    #[test]
+    fn every_switch_of_what_is_reviewed_lands_on_its_own_list() {
+        let tmp = repo_on_disk();
+        let mut app = app_on_disk(tmp.path());
+        app.reload().unwrap();
+        settled_list(&mut app);
+
+        app.set_scope(Scope::Committed).unwrap();
+        assert_eq!(settled_list(&mut app), ["committed.txt"]);
+        app.set_scope(Scope::All).unwrap();
+
+        // Against its own branch only the working copy differs.
+        assert!(app.set_base("feature").unwrap());
+        assert_eq!(settled_list(&mut app), ["edited.txt", "untracked.txt"]);
+        assert!(app.set_base("master").unwrap());
+
+        app.review_branch("master", None).unwrap();
+        assert_eq!(settled_list(&mut app), [] as [&str; 0]);
+        let root = app.canonical_root();
+        app.switch_worktree(&root, None).unwrap();
+        assert_eq!(
+            settled_list(&mut app),
+            ["committed.txt", "edited.txt", "untracked.txt"]
+        );
+
+        // A pull request brings its own files; leaving it brings the
+        // working copy's back.
+        let detail = PrDetail {
+            number: 7,
+            title: "a pull request".to_string(),
+            body: String::new(),
+            author: "reviewer".to_string(),
+            source_branch: "feature".to_string(),
+            target_branch: "master".to_string(),
+            head_sha: String::new(),
+            base_sha: String::new(),
+            start_sha: None,
+            node_id: String::new(),
+            url: String::new(),
+        };
+        let data = PrData {
+            detail,
+            files: Vec::new(),
+            threads: Vec::new(),
+            conversation: Vec::new(),
+            viewed: None,
+        };
+        app.enter_pr_session(Arc::new(data)).unwrap();
+        assert_eq!(app.files.len(), 1);
+        app.leave_pr_session().unwrap();
+        assert_eq!(
+            settled_list(&mut app),
+            ["committed.txt", "edited.txt", "untracked.txt"]
+        );
     }
 
     fn parts(command: &std::process::Command) -> (String, Vec<String>) {

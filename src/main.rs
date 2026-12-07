@@ -41,7 +41,7 @@ fn main() -> Result<()> {
     let vcs = drift::vcs::detect(&cli.path)?;
     // Base priority: --base flag, then config, then auto-detection.
     let base = cli.base.clone().or_else(|| config.base.clone());
-    let mut app = App::new(vcs, base.as_deref(), config)?;
+    let mut app = App::start(vcs, base.as_deref(), config)?;
     if let Some(number) = cli.pr {
         app.open_pr_at_start(number);
     }

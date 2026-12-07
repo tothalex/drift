@@ -250,11 +250,7 @@ fn conversation_view(data: &PrData) -> FileView {
             });
         }
     }
-    FileView::Sections {
-        sections,
-        scope_max: 0,
-        diffstat: (0, 0),
-    }
+    FileView::sections(sections, 0, (0, 0))
 }
 
 /// One comment as rows: a head plus its wrapped body.

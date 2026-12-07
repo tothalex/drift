@@ -3,13 +3,18 @@
 //!
 //! The change list is computed by building an in-memory index from the
 //! merge-base tree and running gix's index-vs-worktree status against it:
-//! that is semantically `git diff <ancestor>` plus untracked files, with
-//! rename tracking. Per-file diffs pair the ancestor blob with the
+//! that is semantically `git diff <ancestor>` plus untracked files. Renames
+//! are paired afterwards with gix's rewrite tracker, fed only the files
+//! that could be one. Per-file diffs pair the ancestor blob with the
 //! working-tree file through imara-diff.
 
+use std::collections::HashSet;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
-use gix::bstr::ByteSlice;
+use gix::bstr::{BString, ByteSlice};
+use gix::diff::rewrites::tracker::{Change, ChangeKind};
 use gix::status::UntrackedFiles;
 use gix::status::index_worktree::Item;
 use gix::status::index_worktree::iter::Summary;
@@ -91,10 +96,34 @@ impl GixVcs {
     }
 
     fn blob_at(&self, rev: &RevisionId, path: &Path) -> Option<Vec<u8>> {
+        let id = self.blob_id_at(rev, path)?;
+        Some(self.repo.find_object(id).ok()?.detach().data)
+    }
+
+    fn blob_id_at(&self, rev: &RevisionId, path: &Path) -> Option<gix::ObjectId> {
         let id = gix::ObjectId::from_hex(rev.0.as_bytes()).ok()?;
         let commit = self.repo.find_object(id).ok()?.peel_to_commit().ok()?;
         let entry = commit.tree().ok()?.lookup_entry_by_path(path).ok()??;
-        Some(entry.object().ok()?.detach().data)
+        Some(entry.object_id())
+    }
+
+    fn read_side(&self, side: &Side) -> Option<Vec<u8>> {
+        match side {
+            Side::Blob(rev, path) => self.blob_at(rev, path),
+            Side::Worktree(path) => std::fs::read(self.root.join(path)).ok(),
+        }
+    }
+
+    /// The side's byte size from metadata alone: the object header, or
+    /// the file's stat — nothing is inflated or read.
+    fn side_size(&self, side: &Side) -> Option<u64> {
+        match side {
+            Side::Blob(rev, path) => {
+                let id = self.blob_id_at(rev, path)?;
+                Some(self.repo.find_header(id).ok()?.size())
+            }
+            Side::Worktree(path) => Some(std::fs::metadata(self.root.join(path)).ok()?.len()),
+        }
     }
 
     fn find_commit(&self, rev: &RevisionId) -> Result<gix::Commit<'_>, VcsError> {
@@ -134,34 +163,40 @@ impl GixVcs {
     /// ancestor, HEAD under the uncommitted scope, or the commit's first
     /// parent under a commit scope.
     fn old_side(&self, cmp: &Comparison, file: &ChangedFile) -> Option<Vec<u8>> {
+        self.read_side(&self.old_source(cmp, file)?)
+    }
+
+    fn old_source<'a>(&self, cmp: &Comparison, file: &'a ChangedFile) -> Option<Side<'a>> {
         if file.status == FileStatus::Untracked {
             return None;
         }
         let old_path = file.old_path.as_deref().unwrap_or(&file.path);
-        match &cmp.scope {
-            Scope::Commit(rev) => self.blob_at(&self.first_parent(rev)?, old_path),
-            Scope::Uncommitted => self.blob_at(&self.work_rev(cmp).ok()?, old_path),
-            _ => self.blob_at(&cmp.ancestor, old_path),
-        }
+        let rev = match &cmp.scope {
+            Scope::Commit(rev) => self.first_parent(rev)?,
+            Scope::Uncommitted => self.work_rev(cmp).ok()?,
+            _ => cmp.ancestor.clone(),
+        };
+        Some(Side::Blob(rev, old_path))
     }
 
     /// The file's content on the new side of the scoped comparison.
     fn new_side(&self, cmp: &Comparison, file: &ChangedFile) -> Option<Vec<u8>> {
-        match &cmp.scope {
+        self.read_side(&self.new_source(cmp, file)?)
+    }
+
+    fn new_source<'a>(&self, cmp: &Comparison, file: &'a ChangedFile) -> Option<Side<'a>> {
+        Some(match &cmp.scope {
             // A commit's new side is its own tree, not the working copy;
             // committed work ends at HEAD.
-            Scope::Commit(rev) => self.blob_at(rev, &file.path),
-            Scope::Committed => self
-                .work_rev(cmp)
-                .ok()
-                .and_then(|tip| self.blob_at(&tip, &file.path)),
+            Scope::Commit(rev) => Side::Blob(rev.clone(), &file.path),
+            Scope::Committed => Side::Blob(self.work_rev(cmp).ok()?, &file.path),
             // The working copy is the new side only when the review is
             // this worktree's own; a branch's ends at its tip.
             _ => match &cmp.work {
-                Some(tip) => self.blob_at(tip, &file.path),
-                None => std::fs::read(self.root.join(&file.path)).ok(),
+                Some(tip) => Side::Blob(tip.clone(), &file.path),
+                None => Side::Worktree(&file.path),
             },
-        }
+        })
     }
 
     /// The files a single commit changed, against its first parent (the
@@ -413,6 +448,12 @@ impl Vcs for GixVcs {
         for (i, stat) in stats {
             ancestor_index.entries_mut()[i].stat = stat;
         }
+        // The grafted stats are only as trustworthy as they were in the
+        // real index, whose timestamp marks which of them are racy: a
+        // file rewritten in the same second the index was, at the same
+        // size, has a matching stat and different content. A synthesized
+        // index is stamped "now", which would vouch for all of them.
+        ancestor_index.set_timestamp(tracked.timestamp());
 
         let platform = self
             .repo
@@ -422,55 +463,70 @@ impl Vcs for GixVcs {
                 ancestor_index,
             ))
             .untracked_files(UntrackedFiles::Files)
-            .index_worktree_rewrites(gix::diff::Rewrites {
-                copies: None,
-                percentage: Some(0.5),
-                limit: 1000,
-                track_empty: false,
-            });
+            // gix pairs renames by hashing every untracked file, on
+            // every scan; [`Self::pair_renames`] does it for less.
+            .index_worktree_rewrites(None);
         let iter = platform
-            .into_index_worktree_iter(Vec::<gix::bstr::BString>::new())
+            .into_index_worktree_iter(Vec::<BString>::new())
             .map_err(tool)?;
 
         let mut files = Vec::new();
+        let mut removed = Vec::new();
+        let mut added = Vec::new();
         for item in iter {
             let item = item.map_err(tool)?;
             let Some(summary) = item.summary() else {
                 continue; // index-update bookkeeping, not a change
             };
             let path = PathBuf::from(item.rela_path().to_str_lossy().into_owned());
-            let (status, old_path) = match (summary, &item) {
-                (Summary::Renamed | Summary::Copied, Item::Rewrite { source, copy, .. }) => (
-                    if *copy {
-                        FileStatus::Copied
-                    } else {
-                        FileStatus::Renamed
-                    },
-                    Some(PathBuf::from(
-                        source.rela_path().to_str_lossy().into_owned(),
-                    )),
-                ),
-                (Summary::Removed, _) => (FileStatus::Deleted, None),
+            let status = match (summary, &item) {
+                (Summary::Removed, Item::Modification { entry, .. }) => {
+                    removed.push(Removed {
+                        at: files.len(),
+                        path: item.rela_path().to_owned(),
+                        id: entry.id,
+                        mode: entry.mode,
+                    });
+                    FileStatus::Deleted
+                }
+                (Summary::Removed, _) => FileStatus::Deleted,
                 // The ancestor-as-index makes committed additions and
                 // untracked files look alike; the real index tells them
                 // apart.
                 (Summary::Added, _) => {
-                    let status = if tracked.entry_by_path(item.rela_path()).is_some() {
+                    if let Item::DirectoryContents { entry, .. } = &item {
+                        added.push(Added {
+                            at: files.len(),
+                            path: item.rela_path().to_owned(),
+                            kind: entry.disk_kind,
+                        });
+                    }
+                    if tracked.entry_by_path(item.rela_path()).is_some() {
                         FileStatus::Added
                     } else {
                         FileStatus::Untracked
-                    };
-                    (status, None)
+                    }
                 }
-                (Summary::IntentToAdd, _) => (FileStatus::Added, None),
-                _ => (FileStatus::Modified, None),
+                (Summary::IntentToAdd, _) => FileStatus::Added,
+                _ => FileStatus::Modified,
             };
             files.push(ChangedFile {
                 status,
                 path,
-                old_path,
+                old_path: None,
             });
         }
+        let mut renamed_away = HashSet::new();
+        for (to, from) in self.pair_renames(&tracked, &removed, &added) {
+            files[to].status = FileStatus::Renamed;
+            files[to].old_path = Some(files[from].path.clone());
+            renamed_away.insert(from);
+        }
+        let mut at = 0;
+        files.retain(|_| {
+            at += 1;
+            !renamed_away.contains(&(at - 1))
+        });
         files.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(files)
     }
@@ -501,6 +557,12 @@ impl Vcs for GixVcs {
         let id = gix::objs::compute_hash(self.repo.object_hash(), gix::object::Kind::Blob, &data)
             .ok()?;
         Some(id.to_string())
+    }
+
+    fn content_size(&self, cmp: &Comparison, file: &ChangedFile) -> Option<u64> {
+        let old = self.old_source(cmp, file).and_then(|s| self.side_size(&s));
+        let new = self.new_source(cmp, file).and_then(|s| self.side_size(&s));
+        old.max(new)
     }
 
     fn file_at_ancestor(&self, cmp: &Comparison, file: &ChangedFile) -> Option<String> {
@@ -582,12 +644,7 @@ impl Vcs for GixVcs {
             out.push(info);
         }
         for proxy in self.repo.worktrees().map_err(tool)? {
-            // A worktree whose directory was deleted without `git
-            // worktree prune` still has its private git dir; skip it
-            // rather than offering a row that cannot be opened.
-            if let Ok(repo) = proxy.into_repo()
-                && let Some(info) = worktree_info(&repo)
-            {
+            if let Some(info) = self.linked_worktree_info(&proxy) {
                 out.push(info);
             }
         }
@@ -602,6 +659,8 @@ impl Vcs for GixVcs {
     fn branch_tips(&self) -> Result<Vec<BranchInfo>, VcsError> {
         let platform = self.repo.references().map_err(tool)?;
         let mut branches: Vec<BranchInfo> = Vec::new();
+        // A local branch shadows the remote one of its name.
+        let mut seen: HashSet<String> = HashSet::new();
         for prefix in ["refs/heads/", "refs/remotes/"] {
             let iter = platform.prefixed(prefix).map_err(tool)?;
             for reference in iter.flatten() {
@@ -610,7 +669,7 @@ impl Vcs for GixVcs {
                     continue;
                 }
                 let name = reference.name().shorten().to_str_lossy().into_owned();
-                if branches.iter().any(|branch| branch.name == name) {
+                if !seen.insert(name.clone()) {
                     continue;
                 }
                 let Some(commit) = reference
@@ -684,6 +743,323 @@ impl Vcs for GixVcs {
             message: commit.message_raw().ok()?.to_str_lossy().trim().to_string(),
         })
     }
+}
+
+/// A file of the ancestor that the working copy no longer has.
+struct Removed {
+    /// Its place in the change list.
+    at: usize,
+    path: BString,
+    id: gix::ObjectId,
+    mode: gix::index::entry::Mode,
+}
+
+/// A file the working copy has and the ancestor doesn't.
+struct Added {
+    at: usize,
+    path: BString,
+    kind: Option<gix::dir::entry::Kind>,
+}
+
+/// What is known of an added file's content without reading it.
+enum Identity {
+    Known(gix::ObjectId, gix::objs::tree::EntryMode),
+    /// A regular file of `len` bytes that has to be hashed to tell.
+    Unread {
+        path: PathBuf,
+        len: u64,
+    },
+}
+
+/// The blob ids of working-copy files, in order; `None` for one that
+/// can't be read. Spread over a few threads: the files are independent,
+/// and a changeset can bring thousands of them.
+fn hash_files(hash: gix::hash::Kind, files: &[(&Path, u64)]) -> Vec<Option<gix::ObjectId>> {
+    static NEVER: AtomicBool = AtomicBool::new(false);
+    let hash_one = |(path, len): &(&Path, u64)| {
+        let mut content = std::fs::File::open(path).ok()?;
+        let progress = &mut gix::progress::Discard;
+        gix::objs::compute_stream_hash(
+            hash,
+            gix::objs::Kind::Blob,
+            &mut content,
+            *len,
+            progress,
+            &NEVER,
+        )
+        .ok()
+    };
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get() / 2)
+        .clamp(1, 4);
+    let per_thread = files.len().div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = files
+            .chunks(per_thread)
+            .map(|chunk| {
+                let worker = scope.spawn(move || chunk.iter().map(hash_one).collect::<Vec<_>>());
+                (chunk.len(), worker)
+            })
+            .collect();
+        // A worker that died still owes one answer per file: the ids
+        // are matched to the files by position.
+        workers
+            .into_iter()
+            .flat_map(|(owed, worker)| worker.join().unwrap_or_else(|_| vec![None; owed]))
+            .collect()
+    })
+}
+
+/// One side of a possible rename, as gix's rewrite tracker sees it.
+#[derive(Clone)]
+struct Candidate {
+    id: gix::ObjectId,
+    mode: gix::objs::tree::EntryMode,
+    kind: ChangeKind,
+    at: usize,
+}
+
+impl Change for Candidate {
+    fn id(&self) -> &gix::hash::oid {
+        &self.id
+    }
+    fn relation(&self) -> Option<gix::diff::tree::visit::Relation> {
+        None
+    }
+    fn kind(&self) -> ChangeKind {
+        self.kind
+    }
+    fn entry_mode(&self) -> gix::objs::tree::EntryMode {
+        self.mode
+    }
+    fn id_and_entry_mode(&self) -> (&gix::hash::oid, gix::objs::tree::EntryMode) {
+        (&self.id, self.mode)
+    }
+}
+
+/// What makes a deletion and an addition one rename: the same content,
+/// or at least half of it.
+const RENAMES: gix::diff::Rewrites = gix::diff::Rewrites {
+    copies: None,
+    percentage: Some(0.5),
+    limit: 1000,
+    track_empty: false,
+};
+
+/// Whether a file of `size` bytes can be what one of the deleted files
+/// (their sizes, ascending) was renamed to. The tracker scores a pair by
+/// the bytes they share over the larger of the two, so a file less than
+/// half or more than twice a deleted one's size can never reach
+/// [`RENAMES`]' threshold with it — and need not be read to find out.
+fn could_be_renamed_from(size: u64, removed_sizes: &[u64]) -> bool {
+    let nearest = removed_sizes.partition_point(|&removed| removed.saturating_mul(2) < size);
+    removed_sizes
+        .get(nearest)
+        .is_some_and(|&removed| removed <= size.saturating_mul(2))
+}
+
+impl GixVcs {
+    /// Pair deleted files with added ones as renames, by content:
+    /// (added, deleted) places in the change list. Best-effort — a pair
+    /// that can't be established stays a deletion and an addition.
+    ///
+    /// gix's status can do this itself, by hashing every added and
+    /// untracked file on every scan. Here an added file's id comes from
+    /// the real index when its stat still vouches for it, and a file is
+    /// read only when some deleted file is close enough in size to have
+    /// become it ([`could_be_renamed_from`]).
+    fn pair_renames(
+        &self,
+        tracked: &gix::index::State,
+        removed: &[Removed],
+        added: &[Added],
+    ) -> Vec<(usize, usize)> {
+        if removed.is_empty() || added.is_empty() {
+            return Vec::new();
+        }
+        let mut removed_sizes: Vec<u64> = removed
+            .iter()
+            .filter_map(|file| Some(self.repo.find_header(file.id).ok()?.size()))
+            .collect();
+        removed_sizes.sort_unstable();
+        let stat_options = self.repo.stat_options().unwrap_or_default();
+
+        let mut tracker = gix::diff::rewrites::Tracker::new(RENAMES);
+        for file in removed {
+            let Some(mode) = file.mode.to_tree_entry_mode() else {
+                continue;
+            };
+            let candidate = Candidate {
+                id: file.id,
+                mode,
+                kind: ChangeKind::Deletion,
+                at: file.at,
+            };
+            tracker.try_push_change(candidate, file.path.as_ref());
+        }
+        let identities: Vec<Option<Identity>> = added
+            .iter()
+            .map(|file| self.added_identity(tracked, file, &removed_sizes, stat_options))
+            .collect();
+        let unread: Vec<(&Path, u64)> = identities
+            .iter()
+            .filter_map(|identity| match identity {
+                Some(Identity::Unread { path, len }) => Some((path.as_path(), *len)),
+                _ => None,
+            })
+            .collect();
+        let mut hashed = hash_files(self.repo.object_hash(), &unread).into_iter();
+        for (file, identity) in added.iter().zip(&identities) {
+            let (id, mode) = match identity {
+                Some(Identity::Known(id, mode)) => (*id, *mode),
+                Some(Identity::Unread { .. }) => match hashed.next().flatten() {
+                    Some(id) => (id, gix::objs::tree::EntryKind::Blob.into()),
+                    None => continue,
+                },
+                None => continue,
+            };
+            let candidate = Candidate {
+                id,
+                mode,
+                kind: ChangeKind::Addition,
+                at: file.at,
+            };
+            tracker.try_push_change(candidate, file.path.as_ref());
+        }
+
+        // The added side is read from the working copy, like the diffs
+        // the pairs will be shown with.
+        let roots = gix::diff::blob::pipeline::WorktreeRoots {
+            old_root: None,
+            new_root: Some(self.root.clone()),
+        };
+        let Ok(mut cache) = self
+            .repo
+            .diff_resource_cache(gix::diff::blob::pipeline::Mode::ToGit, roots)
+        else {
+            return Vec::new();
+        };
+        let mut pairs = Vec::new();
+        let paired = tracker.emit(
+            |to, from| {
+                if let Some(from) = from {
+                    pairs.push((to.change.at, from.change.at));
+                }
+                ControlFlow::Continue(())
+            },
+            &mut cache,
+            &self.repo.objects,
+            |_push| Ok::<_, std::io::Error>(()),
+        );
+        match paired {
+            Ok(_) => pairs,
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// What an added file would be in git, or `None` when it can't be a
+    /// rename's destination at all.
+    fn added_identity(
+        &self,
+        tracked: &gix::index::State,
+        file: &Added,
+        removed_sizes: &[u64],
+        stat_options: gix::index::entry::stat::Options,
+    ) -> Option<Identity> {
+        use gix::dir::entry::Kind;
+        use gix::objs::tree::EntryKind;
+
+        let path = self.root.join(gix::path::from_bstr(file.path.as_bstr()));
+        match file.kind? {
+            Kind::File => {
+                let meta = gix::index::fs::Metadata::from_path_no_follow(&path).ok()?;
+                // Added to the real index and untouched since: the id
+                // is on record. A racy entry's stat proves nothing.
+                if let Some(entry) = tracked.entry_by_path(file.path.as_ref())
+                    && let Ok(stat) = gix::index::entry::Stat::from_fs(&meta)
+                    && entry.stat.matches(&stat, stat_options)
+                    && !entry.stat.is_racy(tracked.timestamp(), stat_options)
+                {
+                    let mode = entry.mode.to_tree_entry_mode()?;
+                    return Some(Identity::Known(entry.id, mode));
+                }
+                let len = meta.len();
+                could_be_renamed_from(len, removed_sizes).then_some(Identity::Unread { path, len })
+            }
+            Kind::Symlink => {
+                let target = gix::path::into_bstr(std::fs::read_link(&path).ok()?);
+                let hash = self.repo.object_hash();
+                let id = gix::objs::compute_hash(hash, gix::objs::Kind::Blob, &target).ok()?;
+                Some(Identity::Known(id, EntryKind::Link.into()))
+            }
+            Kind::Untrackable | Kind::Directory | Kind::Repository => None,
+        }
+    }
+
+    /// One linked worktree's board row, read off its private git dir:
+    /// where its `gitdir` file says it is checked out, and the HEAD
+    /// beside it resolved against this repository — all worktrees share
+    /// its refs and objects. Opening a repository per worktree would
+    /// say the same and cost milliseconds each, on the thread the board
+    /// opens on.
+    fn linked_worktree_info(&self, proxy: &gix::worktree::Proxy<'_>) -> Option<WorktreeInfo> {
+        // A worktree whose directory was deleted without `git worktree
+        // prune` still has its private git dir; it has no path to
+        // canonicalize and is skipped, rather than offered as a row
+        // that cannot be opened.
+        let path = proxy.base().ok()?.canonicalize().ok()?;
+        let head = std::fs::read(proxy.git_dir().join("HEAD")).ok()?;
+        let head = gix::refs::file::loose::Reference::try_from_path(
+            "HEAD".try_into().ok()?,
+            &head,
+            self.repo.object_hash(),
+        )
+        .ok()?;
+        let (branch, tip) = match head.target {
+            gix::refs::Target::Symbolic(name) => {
+                // An unborn branch has a name and no tip yet.
+                let tip = self
+                    .repo
+                    .try_find_reference(name.as_ref())
+                    .ok()
+                    .flatten()
+                    .and_then(|mut reference| reference.peel_to_id().ok())
+                    .map(|id| id.detach());
+                (Some(name.shorten().to_str_lossy().into_owned()), tip)
+            }
+            gix::refs::Target::Object(id) => (None, Some(id)),
+        };
+        Some(WorktreeInfo {
+            name: dir_name(&path),
+            path,
+            branch,
+            last_commit: tip.map_or(0, |id| self.commit_seconds(id)),
+        })
+    }
+
+    /// The commit's committer time; 0 when it can't be read, which
+    /// sorts its row last rather than dropping it.
+    fn commit_seconds(&self, id: gix::ObjectId) -> i64 {
+        self.repo
+            .find_object(id)
+            .ok()
+            .and_then(|object| object.peel_to_commit().ok())
+            .and_then(|commit| commit.time().ok())
+            .map_or(0, |time| time.seconds)
+    }
+}
+
+/// The directory's own name, as the board titles a worktree.
+fn dir_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// Where one side of a file's comparison lives.
+enum Side<'a> {
+    Blob(RevisionId, &'a Path),
+    Worktree(&'a Path),
 }
 
 fn tool(err: impl std::fmt::Display) -> VcsError {
@@ -808,10 +1184,7 @@ fn worktree_info(repo: &gix::Repository) -> Option<WorktreeInfo> {
     // was invoked ("." when launched in place) — the board needs a real
     // name to show and a real path to match agent directories against.
     let path = repo.workdir()?.canonicalize().ok()?;
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.display().to_string());
+    let name = dir_name(&path);
     let head = repo.head().ok();
     let branch = head
         .as_ref()
@@ -832,4 +1205,21 @@ fn worktree_info(repo: &gix::Repository) -> Option<WorktreeInfo> {
         branch,
         last_commit,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_file_within_twice_a_deleted_ones_size_can_be_its_rename() {
+        let removed = [100, 4_000];
+        for size in [50, 100, 200, 2_000, 4_000, 8_000] {
+            assert!(could_be_renamed_from(size, &removed), "{size}");
+        }
+        for size in [0, 49, 201, 1_999, 8_001, 127_000_000] {
+            assert!(!could_be_renamed_from(size, &removed), "{size}");
+        }
+        assert!(!could_be_renamed_from(100, &[]));
+    }
 }
