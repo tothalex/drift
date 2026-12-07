@@ -56,11 +56,7 @@ fn view(detail: Option<&CommitDetail>) -> FileView {
         false => message,
     };
     lines.extend(super::pr::body_rows("", "", message));
-    FileView::Sections {
-        sections: vec![Section { lines }],
-        scope_max: 0,
-        diffstat: (0, 0),
-    }
+    FileView::sections(vec![Section { lines }], 0, (0, 0))
 }
 
 #[cfg(test)]

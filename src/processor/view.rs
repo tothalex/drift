@@ -10,6 +10,8 @@ pub enum FileView {
     TooLarge,
     /// Pure rename or mode change — no content difference.
     Unchanged,
+    /// More than a review shows unasked; one key loads it in full.
+    Deferred(Deferred),
     Sections {
         sections: Vec<Section>,
         /// Deepest available scope level: how far outward the block scope
@@ -17,7 +19,21 @@ pub enum FileView {
         scope_max: usize,
         /// (added, removed) line counts, precomputed for the header.
         diffstat: (usize, usize),
+        /// The largest line number any row shows — what the gutter has
+        /// to fit, the same for every row so text never shifts.
+        max_lineno: u32,
     },
+}
+
+/// Why a file's view was withheld (see [`super::budget`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Deferred {
+    /// A side of the file is this many bytes.
+    Bytes(u64),
+    /// The diff runs to this many lines.
+    Lines(usize),
+    /// The longest line is this many bytes: minified, or machine-written.
+    LongLine(usize),
 }
 
 /// One reviewable unit: a semantic block enclosing changes, or — when no
@@ -103,6 +119,37 @@ impl<'a> FlatLine<'a> {
 }
 
 impl FileView {
+    /// A view over `sections`, measured for its gutter.
+    pub fn sections(
+        sections: Vec<Section>,
+        scope_max: usize,
+        diffstat: (usize, usize),
+    ) -> FileView {
+        let max_lineno = sections
+            .iter()
+            .flat_map(|section| &section.lines)
+            .filter_map(|line| match line {
+                ViewLine::Diff { line, .. } => line.shown_lineno(),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        FileView::Sections {
+            sections,
+            scope_max,
+            diffstat,
+            max_lineno,
+        }
+    }
+
+    /// The largest line number a row of this view shows; 0 without any.
+    pub fn max_lineno(&self) -> u32 {
+        match self {
+            FileView::Sections { max_lineno, .. } => *max_lineno,
+            _ => 0,
+        }
+    }
+
     /// The canonical flattening of the view in display order. Cursor
     /// indexing, mouse hit-testing, copying, and rendering all derive
     /// from this one definition so they can never disagree.
@@ -163,6 +210,33 @@ impl FileView {
             _ => 1,
         }
     }
+
+    /// Roughly the bytes this view holds — what the view cache budgets
+    /// by. An estimate of the payload, not of the allocator's bill.
+    pub fn weight(&self) -> usize {
+        let FileView::Sections { sections, .. } = self else {
+            return size_of::<FileView>();
+        };
+        sections
+            .iter()
+            .flat_map(|section| &section.lines)
+            .map(|line| {
+                size_of::<ViewLine>()
+                    + match line {
+                        ViewLine::Diff {
+                            line, spans, emph, ..
+                        } => {
+                            line.content.len()
+                                + spans.len() * size_of::<HighlightSpan>()
+                                + emph.len() * size_of::<(usize, usize)>()
+                        }
+                        ViewLine::CommentFold { summary, .. } => summary.len(),
+                        ViewLine::CommentBody { text, .. } => text.len(),
+                        _ => 0,
+                    }
+            })
+            .sum()
+    }
 }
 
 /// Byte offset of the `ch`-th character of `s` (clamped to the end).
@@ -186,8 +260,8 @@ mod tests {
 
     #[test]
     fn flat_lines_inserts_separators_between_sections() {
-        let view = FileView::Sections {
-            sections: vec![
+        let view = FileView::sections(
+            vec![
                 Section {
                     lines: vec![diff_line("a"), diff_line("b")],
                 },
@@ -195,9 +269,9 @@ mod tests {
                     lines: vec![diff_line("c")],
                 },
             ],
-            scope_max: 0,
-            diffstat: (0, 0),
-        };
+            0,
+            (0, 0),
+        );
         let contents: Vec<Option<&str>> = view.flat_lines().map(|fl| fl.content()).collect();
         assert_eq!(contents, vec![Some("a"), Some("b"), Some(""), Some("c")]);
         assert_eq!(view.flat_len(), 4);
@@ -205,19 +279,14 @@ mod tests {
 
     #[test]
     fn fold_markers_have_no_content() {
-        let view = FileView::Sections {
-            sections: vec![Section {
-                lines: vec![
-                    ViewLine::Collapsed { count: 5 },
-                    ViewLine::CommentFold {
-                        count: 3,
-                        summary: String::new(),
-                    },
-                ],
-            }],
-            scope_max: 0,
-            diffstat: (0, 0),
-        };
+        let lines = vec![
+            ViewLine::Collapsed { count: 5 },
+            ViewLine::CommentFold {
+                count: 3,
+                summary: String::new(),
+            },
+        ];
+        let view = FileView::sections(vec![Section { lines }], 0, (0, 0));
         assert!(view.flat_lines().all(|fl| fl.content().is_none()));
     }
 
@@ -231,13 +300,9 @@ mod tests {
                 content: format!("line {n}"),
             })
         };
-        let view = FileView::Sections {
-            sections: vec![Section {
-                lines: vec![numbered(10), numbered(11), numbered(14)],
-            }],
-            scope_max: 0,
-            diffstat: (0, 0),
-        };
+        let lines = vec![numbered(10), numbered(11), numbered(14)];
+        let view = FileView::sections(vec![Section { lines }], 0, (0, 0));
+        assert_eq!(view.max_lineno(), 14);
         assert_eq!(view.lineno_at(1), Some(11));
         assert_eq!(view.row_of_lineno(11), Some(1));
         // Line 12 no longer shown: land on the nearest following row.

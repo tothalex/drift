@@ -18,8 +18,14 @@ use ratatui::widgets::{Clear, Paragraph};
 use crate::app::App;
 use crate::theme::Theme;
 
-/// Columns before the code text: accent bar (1) + line number (4) + gap (1).
-pub const CODE_GUTTER: u16 = 6;
+/// Columns before the code text: accent bar (1) + line number + gap (1).
+/// The number column holds four digits, and more only for a view whose
+/// largest line number needs them — one width for the whole view, so
+/// its text never shifts sideways while scrolling.
+pub fn code_gutter(max_lineno: u32) -> u16 {
+    let digits = max_lineno.checked_ilog10().map_or(1, |log| log + 1);
+    1 + digits.max(4) as u16 + 1
+}
 
 /// The focused pane's header lights up: cursor keys act there.
 fn header_style(theme: &Theme, focused: bool) -> Style {
@@ -57,6 +63,19 @@ fn search_range(content: &str, query_lower: &str) -> Option<(usize, usize)> {
     let start = content.to_lowercase().find(query_lower)?;
     let end = start + query_lower.len();
     content.get(start..end).map(|_| (start, end))
+}
+
+/// `n` with thousands separators: "1,234,567".
+fn grouped(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App) {

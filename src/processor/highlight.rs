@@ -404,7 +404,9 @@ fn inject(
         {
             continue;
         }
-        let Some(inner_tree) = parser.parse(source, None) else {
+        let Some(inner_tree) =
+            treesitter::parse_within(&mut parser, source, treesitter::PARSE_BUDGET)
+        else {
             continue;
         };
         let Some(inner) =

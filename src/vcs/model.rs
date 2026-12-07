@@ -157,6 +157,17 @@ pub struct DiffLine {
     pub content: String,
 }
 
+impl DiffLine {
+    /// The number the line is known by: its new-side one, or — for a
+    /// removed line, which has none — its old-side one.
+    pub fn shown_lineno(&self) -> Option<u32> {
+        match self.kind {
+            LineKind::Removed => self.old_lineno,
+            LineKind::Added | LineKind::Context => self.new_lineno,
+        }
+    }
+}
+
 /// One worktree of the repository, as the review board lists it.
 ///
 /// Cheap to build — refs only, no status scan. The counts the board

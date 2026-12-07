@@ -28,6 +28,10 @@ pub struct CodeView {
     /// as its top row instead of re-centering, so the text stays put
     /// under the pointer.
     pending_top: Option<usize>,
+    /// The new-side line the cursor belongs on once the view it is
+    /// waiting for arrives — a view recomputed in the background has no
+    /// rows to anchor on yet.
+    pub pending_anchor: Option<u32>,
 }
 
 impl Default for CodeView {
@@ -46,6 +50,7 @@ impl CodeView {
             mouse_sel: None,
             pending_center: true,
             pending_top: None,
+            pending_anchor: None,
         }
     }
 
@@ -54,6 +59,7 @@ impl CodeView {
     pub fn reset_for_new_view(&mut self) {
         self.pending_center = true;
         self.pending_top = None;
+        self.pending_anchor = None;
         self.select_anchor = None;
         self.mouse_sel = None;
         self.view_offset = 0;

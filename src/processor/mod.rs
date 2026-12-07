@@ -6,6 +6,7 @@
 //! unchanged runs. Files it can't parse keep the plain hunk view.
 
 pub mod blocks;
+pub mod budget;
 pub mod comments;
 pub mod emphasis;
 pub mod highlight;
@@ -45,6 +46,9 @@ pub struct ViewOptions {
     pub scope: usize,
     /// Fold unchanged comment-only blocks into a one-line summary.
     pub fold_comments: bool,
+    /// The reviewer asked for this file in full: the size budgets
+    /// ([`budget`]) don't apply. Per file, unlike the rest.
+    pub unbounded: bool,
 }
 
 /// `new_source` is the new-side (working tree) content; `None` — e.g. for
@@ -63,10 +67,18 @@ pub fn process(
         FileDiff::Text { hunks } if hunks.is_empty() => return FileView::Unchanged,
         FileDiff::Text { hunks } => hunks,
     };
+    if !options.unbounded
+        && let Some(deferred) = budget::over(hunks)
+    {
+        return FileView::Deferred(deferred);
+    }
+    let parseable = |src: &&str| options.unbounded || src.len() <= budget::MAX_PARSE_BYTES;
 
     // One parse of the new source serves block resolution and
     // highlighting alike.
-    let resolver = new_source.and_then(|src| TsResolver::new(path, src));
+    let resolver = new_source
+        .filter(parseable)
+        .and_then(|src| TsResolver::new(path, src));
     let (mut sections, scope_max, line_ranges) =
         build_sections(hunks, resolver.as_ref(), new_source, options);
 
@@ -88,7 +100,7 @@ pub fn process(
             Some(&byte_ranges),
         )
     });
-    let old_highlights = old_source.and_then(|src| {
+    let old_highlights = old_source.filter(parseable).and_then(|src| {
         let old_resolver = TsResolver::new(path, src)?;
         let byte_ranges = removed_line_byte_ranges(&sections, &old_resolver);
         highlight::highlight_tree(
@@ -124,11 +136,7 @@ pub fn process(
         }
     }
     let diffstat = diffstat_of(&sections);
-    FileView::Sections {
-        sections,
-        scope_max,
-        diffstat,
-    }
+    FileView::sections(sections, scope_max, diffstat)
 }
 
 /// Merged byte ranges of the removed lines' positions in the old source.
@@ -227,7 +235,13 @@ fn attach_spans(
             _ => new_highlights.zip(line.new_lineno),
         };
         if let Some((highlights, lineno)) = looked_up {
-            *spans = highlights.spans_for(lineno).to_vec();
+            // Spans are ordered: the cut keeps a line's colored prefix.
+            *spans = highlights
+                .spans_for(lineno)
+                .iter()
+                .take_while(|span| span.start < budget::MAX_LINE_BYTES)
+                .cloned()
+                .collect();
         }
     }
 }
@@ -385,6 +399,104 @@ diff --git a/x.rs b/x.rs
                 LineKind::Context,
             ]
         );
+    }
+
+    /// A file added whole: every line of `source` an added line.
+    fn added(source: &str) -> FileDiff {
+        let lines = source
+            .lines()
+            .enumerate()
+            .map(|(i, content)| crate::vcs::model::DiffLine {
+                kind: LineKind::Added,
+                old_lineno: None,
+                new_lineno: Some(i as u32 + 1),
+                content: content.to_string(),
+            })
+            .collect::<Vec<_>>();
+        FileDiff::Text {
+            hunks: vec![Hunk {
+                old_range: (0, 0),
+                new_range: (1, lines.len() as u32),
+                header: String::new(),
+                lines,
+            }],
+        }
+    }
+
+    fn unbounded() -> ViewOptions {
+        ViewOptions {
+            unbounded: true,
+            ..ViewOptions::default()
+        }
+    }
+
+    fn span_count(view: &FileView) -> usize {
+        let FileView::Sections { sections, .. } = view else {
+            panic!("expected sections");
+        };
+        sections
+            .iter()
+            .flat_map(|section| &section.lines)
+            .map(|line| match line {
+                ViewLine::Diff { spans, .. } => spans.len(),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    #[test]
+    fn a_minified_file_is_withheld_until_asked_for() {
+        let bundle = "function f(t,e){return t.map(n=>n*e)}".repeat(1_000);
+        let source = format!("// bundle\n{bundle}\n");
+        let diff = added(&source);
+        let path = Path::new("dist/app.js");
+
+        let view = process(path, &diff, Some(&source), None, ViewOptions::default());
+        let FileView::Deferred(view::Deferred::LongLine(longest)) = view else {
+            panic!("expected the view to be withheld, got {view:?}");
+        };
+        assert_eq!(longest, bundle.len());
+
+        // Asked for, it is there in full — colored only up to the
+        // column budget, however long the line runs.
+        let view = process(path, &diff, Some(&source), None, unbounded());
+        let FileView::Sections { sections, .. } = &view else {
+            panic!("expected sections");
+        };
+        let ViewLine::Diff { line, spans, .. } = &sections[0].lines[1] else {
+            panic!("expected a diff line");
+        };
+        assert_eq!(line.content, bundle);
+        assert!(!spans.is_empty());
+        assert!(spans.iter().all(|s| s.start < budget::MAX_LINE_BYTES));
+    }
+
+    #[test]
+    fn a_source_past_the_parse_budget_shows_as_plain_hunks() {
+        let mut source = String::new();
+        let mut n = 0;
+        while source.len() <= budget::MAX_PARSE_BYTES {
+            source.push_str(&format!("fn generated_{n}() -> u32 {{ {n} }}\n"));
+            n += 1;
+        }
+        let patch = "\
+diff --git a/big.rs b/big.rs
+--- a/big.rs
++++ b/big.rs
+@@ -1,2 +1,2 @@
+-fn generated_0() -> u32 { 9 }
++fn generated_0() -> u32 { 0 }
+ fn generated_1() -> u32 { 1 }";
+        let diff = unidiff::parse(patch);
+        let path = Path::new("big.rs");
+
+        // The diff still shows at once — as git would print it.
+        let view = process(path, &diff, Some(&source), None, ViewOptions::default());
+        assert_eq!(view.flat_len(), 3);
+        assert_eq!(span_count(&view), 0);
+
+        // Asked for in full, the source is parsed like any other.
+        assert!(span_count(&process(path, &diff, Some(&source), None, unbounded())) > 0);
     }
 
     #[test]

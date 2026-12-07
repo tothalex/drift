@@ -109,7 +109,15 @@ base branch, kept live as you edit:
   the exact edit.
 - Long lines wrap at the pane edge (vim-style, hanging behind the
   gutter) instead of clipping. Wrapping is display-only: motions,
-  visual mode, yanks and send-to-agent all stay on real lines.
+  visual mode, yanks and send-to-agent all stay on real lines. A line
+  longer than the whole pane can show stops there, with a count of
+  what's left (`… +87,046 bytes`).
+- Huge files wait for you instead of holding up the review: a file
+  over 16 MB, a diff past 20,000 lines, or a file that looks minified
+  (a line over 20,000 bytes among lines averaging over 500) shows a
+  one-line note in place of its diff, and `o` loads it anyway. A
+  source over 1 MB, or one whose parse takes longer than half a
+  second, falls back to plain hunks.
 - Comment-only lines render as prose with `TODO`/`FIXME` tags accented;
   unchanged comment blocks can be folded to a one-line summary.
 - Two-pane focus: `h` aims the cursor keys at the file tree, `l` at the
@@ -163,8 +171,13 @@ base branch, kept live as you edit:
   board. One commit opens on its message: a `# commit message` entry
   pinned above its files carries the full message, author, and date,
   and the status bar shows its subject.
-- All views are precomputed on background threads — navigation stays
-  instant regardless of changeset size.
+- Nothing slow runs on the keys: views are computed on background
+  threads, the files around the tree cursor ahead of time, so stepping
+  through a review lands on finished ones however large the
+  changeset. A view that takes longer than a moment says `loading…`
+  and arrives when it's done. Scanning the working tree works the same
+  way — at launch, on `r`, and when you switch scope, base or worktree
+  — so drift opens at once on a repository of any size.
 
 Press `?` inside the app for all keybindings.
 

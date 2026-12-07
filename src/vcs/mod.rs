@@ -72,6 +72,14 @@ pub trait Vcs {
         None
     }
 
+    /// Bytes of the file's larger side under the scoped comparison, from
+    /// metadata alone — what decides whether the content is read at all.
+    /// `None` when the provider can't tell cheaply; the file is then
+    /// read as usual.
+    fn content_size(&self, _cmp: &Comparison, _file: &ChangedFile) -> Option<u64> {
+        None
+    }
+
     /// The file's content on the old side of the comparison (at the
     /// ancestor). Best-effort: `None` when it didn't exist there or can't
     /// be read — callers degrade gracefully.

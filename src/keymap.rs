@@ -201,7 +201,7 @@ const HELP: &[(&[Action], &str)] = &[
     ),
     (&[Action::CheckFile], "check file as reviewed, go to next"),
     (&[Action::UncheckLast], "uncheck the last review, jump back"),
-    (&[Action::ToggleDir], "open / close folder"),
+    (&[Action::ToggleDir], "open / close folder, load large file"),
     (&[Action::Search], "search the focused pane"),
     (
         &[Action::NextMatch, Action::PrevMatch],

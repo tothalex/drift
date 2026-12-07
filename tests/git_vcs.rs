@@ -766,3 +766,216 @@ fn branch_tips_are_listed_newest_first() {
     let cmp = vcs.comparison_at(Some("master"), "feature").unwrap();
     assert_eq!(cmp.work, Some(branches[0].tip.clone()));
 }
+
+#[test]
+fn an_edit_that_keeps_size_and_mtime_is_still_reported() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    git(dir, &["init", "-q", "-b", "master"]);
+    git(dir, &["config", "user.email", "t@t.co"]);
+    git(dir, &["config", "user.name", "T"]);
+    git(dir, &["config", "commit.gpgsign", "false"]);
+    // Rewriting moves ctime, and a second boundary would then give the
+    // edit away on its own.
+    git(dir, &["config", "core.trustctime", "false"]);
+
+    // The state a fast editor or agent leaves behind: the file changed
+    // without its size or mtime moving, in the second the index was
+    // written. Stat data alone calls it clean; git rereads it because
+    // the index is no newer than the file.
+    let stamp = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let stamped = |path: &Path| {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+    };
+    write(dir, "a.rs", "fn main() { let limit = 1000; }\n");
+    stamped(&dir.join("a.rs"));
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-qm", "base"]);
+    write(dir, "a.rs", "fn main() { let limit = 9999; }\n");
+    stamped(&dir.join("a.rs"));
+    stamped(&dir.join(".git/index"));
+
+    let vcs = detect(dir).unwrap();
+    let cmp = vcs.comparison(Some("master")).unwrap();
+    let files = vcs.changed_files(&cmp).unwrap();
+    assert_eq!(files.len(), 1, "the edit went unseen: {files:?}");
+    assert_eq!(files[0].path, Path::new("a.rs"));
+    assert_eq!(files[0].status, FileStatus::Modified);
+}
+
+#[test]
+fn content_size_is_the_larger_side_without_reading_either() {
+    let tmp = fixture();
+    let dir = tmp.path();
+    let vcs = detect(dir).unwrap();
+    let cmp = vcs.comparison(Some("master")).unwrap();
+    let files = vcs.changed_files(&cmp).unwrap();
+    let size = |name: &str| {
+        let file = files.iter().find(|f| f.path == Path::new(name)).unwrap();
+        vcs.content_size(&cmp, file)
+    };
+
+    // Grown in the working copy: the new side is the larger.
+    let notes = "one\ntwo\nthree uncommitted\n".len() as u64;
+    assert_eq!(size("notes.txt"), Some(notes));
+    // Untracked: only a new side exists.
+    assert_eq!(size("untracked.rs"), Some("brand new\n".len() as u64));
+
+    // Shrunk: the old side, still in the object store, is the larger.
+    write(dir, "notes.txt", "1\n");
+    assert_eq!(size("notes.txt"), Some("one\ntwo\n".len() as u64));
+}
+
+#[test]
+fn linked_worktrees_are_listed_by_their_own_heads() {
+    let tmp = fixture();
+    let dir = tmp.path();
+    let linked = tempfile::tempdir().unwrap();
+    let at = |name: &str| linked.path().join(name).to_str().unwrap().to_string();
+    git(
+        dir,
+        &["worktree", "add", "-q", "-b", "side", &at("side"), "master"],
+    );
+    git(dir, &["worktree", "add", "-q", "--detach", &at("loose")]);
+    git(dir, &["worktree", "add", "-q", "-b", "gone", &at("gone")]);
+    // Deleted without `git worktree prune`: its git dir lingers.
+    std::fs::remove_dir_all(linked.path().join("gone")).unwrap();
+    write(&linked.path().join("side"), "side.txt", "side work\n");
+    git(&linked.path().join("side"), &["add", "."]);
+    git_dated(
+        &linked.path().join("side"),
+        "2001-01-01T00:00:00Z",
+        &["commit", "-qm", "on the side"],
+    );
+
+    // Asked from the main worktree or from a linked one, the same rows.
+    for from in [dir.to_path_buf(), linked.path().join("loose")] {
+        let worktrees = detect(&from).unwrap().worktrees().unwrap();
+        let row = |name: &str| worktrees.iter().find(|w| w.name == name);
+        assert_eq!(worktrees.len(), 3, "{worktrees:?}");
+        assert!(row("gone").is_none());
+
+        let side = row("side").expect("the branch worktree");
+        assert_eq!(side.branch.as_deref(), Some("side"));
+        assert_eq!(side.last_commit, 978_307_200);
+        assert_eq!(
+            side.path,
+            linked.path().join("side").canonicalize().unwrap()
+        );
+
+        let loose = row("loose").expect("the detached worktree");
+        assert_eq!(loose.branch, None);
+        assert!(loose.last_commit > side.last_commit);
+
+        let main = worktrees
+            .iter()
+            .find(|w| w.path == dir.canonicalize().unwrap())
+            .expect("the main worktree");
+        assert_eq!(main.branch.as_deref(), Some("feature"));
+        // Oldest tip last.
+        assert_eq!(worktrees.last().unwrap().name, "side");
+    }
+}
+
+/// A repo on `feature` whose base holds three files worth renaming.
+fn rename_fixture() -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    git(dir, &["init", "-q", "-b", "master"]);
+    git(dir, &["config", "user.email", "t@t.co"]);
+    git(dir, &["config", "user.name", "T"]);
+    git(dir, &["config", "commit.gpgsign", "false"]);
+    let body = |name: &str| {
+        (0..40)
+            .map(|n| format!("{name} line {n}\n"))
+            .collect::<String>()
+    };
+    write(dir, "plain.txt", &body("plain"));
+    write(dir, "edited.txt", &body("edited"));
+    write(dir, "staged.txt", &body("staged"));
+    write(dir, "gone.txt", &body("gone"));
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-qm", "initial"]);
+    git(dir, &["checkout", "-qb", "feature"]);
+    tmp
+}
+
+#[test]
+fn renames_are_paired_whether_staged_or_only_moved_on_disk() {
+    let tmp = rename_fixture();
+    let dir = tmp.path();
+    // Moved with the shell, never told to git.
+    std::fs::rename(dir.join("plain.txt"), dir.join("moved.txt")).unwrap();
+    // Moved and touched up: most of it is still the same file.
+    let edited = std::fs::read_to_string(dir.join("edited.txt")).unwrap();
+    std::fs::remove_file(dir.join("edited.txt")).unwrap();
+    write(
+        dir,
+        "reworked.txt",
+        &format!("{edited}and a new last line\n"),
+    );
+    // Moved through git, so the real index knows the new path's blob.
+    git(dir, &["mv", "staged.txt", "restaged.txt"]);
+    // Deleted, with nothing like it left behind.
+    std::fs::remove_file(dir.join("gone.txt")).unwrap();
+    write(dir, "unrelated.txt", "nothing in common with anything\n");
+
+    let vcs = detect(dir).unwrap();
+    let cmp = vcs.comparison(Some("master")).unwrap();
+    let files = vcs.changed_files(&cmp).unwrap();
+    let seen: Vec<(&str, FileStatus, Option<&str>)> = files
+        .iter()
+        .map(|f| {
+            (
+                f.path.to_str().unwrap(),
+                f.status,
+                f.old_path.as_deref().and_then(Path::to_str),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            ("gone.txt", FileStatus::Deleted, None),
+            ("moved.txt", FileStatus::Renamed, Some("plain.txt")),
+            ("restaged.txt", FileStatus::Renamed, Some("staged.txt")),
+            ("reworked.txt", FileStatus::Renamed, Some("edited.txt")),
+            ("unrelated.txt", FileStatus::Untracked, None),
+        ]
+    );
+}
+
+#[test]
+fn a_file_far_from_any_deleted_ones_size_is_never_its_rename() {
+    let tmp = rename_fixture();
+    let dir = tmp.path();
+    let plain = std::fs::read_to_string(dir.join("plain.txt")).unwrap();
+    std::fs::remove_file(dir.join("plain.txt")).unwrap();
+    // The deleted file's every line, and ten times as much besides: no
+    // reading it could score this half alike.
+    write(
+        dir,
+        "bulk.txt",
+        &format!("{plain}{}", "padding\n".repeat(2_000)),
+    );
+
+    let vcs = detect(dir).unwrap();
+    let cmp = vcs.comparison(Some("master")).unwrap();
+    let files = vcs.changed_files(&cmp).unwrap();
+    let seen: Vec<(&str, FileStatus)> = files
+        .iter()
+        .map(|f| (f.path.to_str().unwrap(), f.status))
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            ("bulk.txt", FileStatus::Untracked),
+            ("plain.txt", FileStatus::Deleted),
+        ]
+    );
+}

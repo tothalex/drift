@@ -9,12 +9,13 @@ use ratatui::widgets::Paragraph;
 use std::path::Path;
 
 use crate::app::{ActionSpot, App, Pane};
+use crate::keymap::Action;
 use crate::lang::lang_name;
 use crate::processor::comments;
 use crate::processor::highlight::{HighlightSpan, TokenKind};
-use crate::processor::view::{FileView, FlatLine, ViewLine, char_to_byte};
+use crate::processor::view::{Deferred, FileView, FlatLine, ViewLine, char_to_byte};
 use crate::theme::Theme;
-use crate::ui::{CODE_GUTTER, header_style, search_range};
+use crate::ui::{code_gutter, grouped, header_style, search_range};
 use crate::vcs::model::{DiffLine, LineKind};
 
 pub fn draw(frame: &mut Frame, app: &mut App, header: Rect, content: Rect) {
@@ -28,6 +29,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, header: Rect, content: Rect) {
     let title = match (app.current_file(), virtual_name) {
         (_, Some(name)) => name.to_string(),
         (Some(f), None) => f.path.display().to_string(),
+        (None, None) if app.scanning() => "scanning changes…".to_string(),
         (None, None) => "no changes".to_string(),
     };
 
@@ -70,6 +72,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, header: Rect, content: Rect) {
     let total = app.current_view().map_or(0, FileView::flat_len);
     let height = content.height as usize;
     let width = content.width as usize;
+    let limit = visible_chars(width, height);
     let cursor = app.code.cursor.min(total.saturating_sub(1));
     let view_offset = app.code.view_offset;
     let pending_top = app.code.take_pending_top();
@@ -92,7 +95,30 @@ pub fn draw(frame: &mut Frame, app: &mut App, header: Rect, content: Rect) {
     // view_offset re-clamped to the content.
     let (rows, row_map, offset): (Vec<Line>, Vec<(usize, usize)>, isize) = match app.current_view()
     {
+        None if app.view_loading() => (
+            vec![style_row(0, Line::styled(" loading…", dim))],
+            vec![(0, 0)],
+            0,
+        ),
         None => (Vec::new(), Vec::new(), 0),
+        Some(FileView::Deferred(deferred)) => {
+            let what = match deferred {
+                Deferred::Bytes(bytes) => format!("large file ({})", megabytes(*bytes)),
+                Deferred::Lines(lines) => format!("large diff ({} lines)", grouped(*lines)),
+                Deferred::LongLine(bytes) => {
+                    format!("looks minified (a {}-byte line)", grouped(*bytes))
+                }
+            };
+            let key = app.keymap.primary_key(Action::ToggleDir);
+            (
+                vec![style_row(
+                    0,
+                    Line::styled(format!(" {what} — {key} loads it"), dim),
+                )],
+                vec![(0, 0)],
+                0,
+            )
+        }
         Some(FileView::Binary) => (
             vec![style_row(0, Line::styled(" binary file changed", dim))],
             vec![(0, 0)],
@@ -116,6 +142,10 @@ pub fn draw(frame: &mut Frame, app: &mut App, header: Rect, content: Rect) {
         ),
         Some(view @ FileView::Sections { .. }) => {
             let flats: Vec<FlatLine> = view.flat_lines().collect();
+            // Rows without a number of their own hang at the same column
+            // as the code beside them.
+            let gutter = code_gutter(view.max_lineno()) as usize;
+            let pad = " ".repeat(gutter);
             let build = |index: usize, flat: &FlatLine| {
                 let marked = action
                     .as_ref()
@@ -123,13 +153,13 @@ pub fn draw(frame: &mut Frame, app: &mut App, header: Rect, content: Rect) {
                 let mut line = match flat {
                     FlatLine::Separator => Line::default(),
                     FlatLine::Line(ViewLine::Collapsed { count }) => Line::styled(
-                        format!("       ⋯ {count} unchanged lines"),
+                        format!("{pad} ⋯ {count} unchanged lines"),
                         Style::default()
                             .fg(theme.muted)
                             .add_modifier(Modifier::ITALIC),
                     ),
                     FlatLine::Line(ViewLine::CommentFold { count, summary }) => Line::styled(
-                        format!("      ▏ {summary} ⋯ {count} lines"),
+                        format!("{pad}▏ {summary} ⋯ {count} lines"),
                         Style::default()
                             .fg(theme.comment)
                             .add_modifier(Modifier::ITALIC),
@@ -141,16 +171,18 @@ pub fn draw(frame: &mut Frame, app: &mut App, header: Rect, content: Rect) {
                         resolved,
                         collapsed,
                         ..
-                    }) => render_comment_head(theme, author, date, *replies, *resolved, *collapsed),
+                    }) => render_comment_head(
+                        theme, &pad, author, date, *replies, *resolved, *collapsed,
+                    ),
                     FlatLine::Line(ViewLine::CommentBody { text, .. }) => Line::from(vec![
-                        Span::styled("      ┃ ", Style::default().fg(theme.thread)),
+                        Span::styled(format!("{pad}┃ "), Style::default().fg(theme.thread)),
                         Span::styled(
                             text.clone(),
                             Style::default().add_modifier(Modifier::ITALIC),
                         ),
                     ]),
                     FlatLine::Line(ViewLine::CommentHint { text, .. }) => Line::from(vec![
-                        Span::styled("      ┃ ", Style::default().fg(theme.thread)),
+                        Span::styled(format!("{pad}┃ "), Style::default().fg(theme.thread)),
                         Span::styled(
                             format!("↳ {text}"),
                             Style::default()
@@ -168,14 +200,14 @@ pub fn draw(frame: &mut Frame, app: &mut App, header: Rect, content: Rect) {
                         // Comment-only lines read as prose (flag
                         // precomputed by the processor) and highlight
                         // search hits within the prose; code lines get
-                        // the byte-exact renderer.
-                        if sel.is_none() && *comment {
-                            render_comment_line(theme, line, search.as_deref())
+                        // the byte-exact renderer — and so does a line
+                        // too long to show whole, which only it clips.
+                        if sel.is_none() && *comment && line.content.len() <= limit {
+                            render_comment_line(theme, line, search.as_deref(), gutter)
                         } else {
-                            let hit = search
-                                .as_deref()
-                                .and_then(|query| search_range(&line.content, query));
-                            render_diff_line(theme, lang, line, spans, emph, sel, hit)
+                            let query = search.as_deref();
+                            let fit = Fit { gutter, limit };
+                            render_diff_line(theme, lang, line, spans, emph, sel, query, fit)
                         }
                     }
                 };
@@ -188,7 +220,6 @@ pub fn draw(frame: &mut Frame, app: &mut App, header: Rect, content: Rect) {
                 line
             };
 
-            let gutter = CODE_GUTTER as usize;
             // Top line: walk up from the cursor until about half the
             // pane's rows sit above it.
             let mut centered = cursor;
@@ -355,6 +386,7 @@ fn mouse_sel_range(
 /// hidden-reply count when collapsed, and resolution state.
 fn render_comment_head(
     theme: &Theme,
+    pad: &str,
     author: &str,
     date: &str,
     replies: usize,
@@ -364,7 +396,7 @@ fn render_comment_head(
     let accent = Style::default().fg(theme.thread);
     let dim = Style::default().fg(theme.muted);
     let mut parts = vec![
-        Span::styled("      ┃ ".to_string(), accent),
+        Span::styled(format!("{pad}┃ "), accent),
         Span::styled("● ".to_string(), accent),
         Span::styled(author.to_string(), accent.add_modifier(Modifier::BOLD)),
     ];
@@ -394,7 +426,12 @@ fn render_comment_head(
 /// line was added/removed), original indent, a quote bar in place of the
 /// comment markers, and an amber review tag when it starts with one. A
 /// search hit highlights within the prose, keeping the prose rendering.
-fn render_comment_line(theme: &Theme, line: &DiffLine, query_lower: Option<&str>) -> Line<'static> {
+fn render_comment_line(
+    theme: &Theme,
+    line: &DiffLine,
+    query_lower: Option<&str>,
+    gutter: usize,
+) -> Line<'static> {
     let prose = Style::default()
         .fg(theme.comment)
         .add_modifier(Modifier::ITALIC);
@@ -409,7 +446,7 @@ fn render_comment_line(theme: &Theme, line: &DiffLine, query_lower: Option<&str>
 
     let mut parts = vec![
         Span::styled(bar.to_string(), number_style),
-        Span::styled(format!("{:>4} ", lineno(number)), number_style),
+        Span::styled(gutter_number(number, gutter), number_style),
         Span::raw(indent),
         Span::styled("▏ ".to_string(), Style::default().fg(theme.comment)),
     ];
@@ -435,6 +472,14 @@ fn render_comment_line(theme: &Theme, line: &DiffLine, query_lower: Option<&str>
     Line::from(parts)
 }
 
+/// How a row fits its pane: the gutter's width ([`code_gutter`]) and
+/// the most of the line worth rendering ([`visible_chars`]).
+#[derive(Clone, Copy)]
+struct Fit {
+    gutter: usize,
+    limit: usize,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_diff_line(
     theme: &Theme,
@@ -443,7 +488,8 @@ fn render_diff_line(
     spans: &[HighlightSpan],
     emph: &[(usize, usize)],
     sel: Option<(usize, usize)>,
-    search: Option<(usize, usize)>,
+    query_lower: Option<&str>,
+    fit: Fit,
 ) -> Line<'static> {
     let (bar, accent, number) = gutter_parts(theme, line);
     let emph_bg = match line.kind {
@@ -455,9 +501,9 @@ fn render_diff_line(
 
     let mut parts = vec![
         Span::styled(bar.to_string(), number_style),
-        Span::styled(format!("{:>4} ", lineno(number)), number_style),
+        Span::styled(gutter_number(number, fit.gutter), number_style),
     ];
-    parts.extend(render_content(
+    parts.extend(render_clipped(
         theme,
         lang,
         &line.content,
@@ -465,7 +511,8 @@ fn render_diff_line(
         emph,
         emph_bg,
         sel,
-        search,
+        query_lower,
+        fit.limit,
     ));
     Line::from(parts)
 }
@@ -473,18 +520,75 @@ fn render_diff_line(
 /// Accent bar, its color, and the gutter line number for a diff line.
 /// Removed lines show their old-side number; the color disambiguates.
 fn gutter_parts(theme: &Theme, line: &DiffLine) -> (&'static str, Option<Color>, Option<u32>) {
-    match line.kind {
-        LineKind::Added => ("▎", Some(theme.added), line.new_lineno),
-        LineKind::Removed => ("▎", Some(theme.removed), line.old_lineno),
-        LineKind::Context => (" ", None, line.new_lineno),
+    let (bar, accent) = match line.kind {
+        LineKind::Added => ("▎", Some(theme.added)),
+        LineKind::Removed => ("▎", Some(theme.removed)),
+        LineKind::Context => (" ", None),
+    };
+    (bar, accent, line.shown_lineno())
+}
+
+/// The gutter's number column and the gap after it: everything of a
+/// `gutter`-wide gutter but the accent bar. Shared with the peek overlay.
+pub(super) fn gutter_number(number: Option<u32>, gutter: usize) -> String {
+    let width = gutter.saturating_sub(2);
+    format!("{:>width$} ", lineno(number))
+}
+
+/// The most of one line a pane can show. A view line starts on a row of
+/// its own and the pane scrolls by whole lines, so what lies past
+/// `width × height` cells is never on screen; rendering stops there,
+/// which keeps a multi-megabyte line as cheap per frame as any other.
+pub(super) fn visible_chars(width: usize, height: usize) -> usize {
+    width.saturating_mul(height).max(1)
+}
+
+/// `content` cut to its first `limit` chars, and the bytes left out.
+fn clip(content: &str, limit: usize) -> (&str, usize) {
+    // No more bytes than the limit means no more chars, uncounted.
+    if content.len() <= limit {
+        return (content, 0);
     }
+    match content.char_indices().nth(limit) {
+        Some((at, _)) => (&content[..at], content.len() - at),
+        None => (content, 0),
+    }
+}
+
+/// [`render_content`] over as much of the line as the pane can show
+/// ([`visible_chars`]), with a note of what was left out. The search
+/// query is matched within that part only. Shared with the peek overlay.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_clipped(
+    theme: &Theme,
+    lang: Option<&HashMap<String, Color>>,
+    content: &str,
+    spans: &[HighlightSpan],
+    emph: &[(usize, usize)],
+    emph_bg: Color,
+    sel: Option<(usize, usize)>,
+    query_lower: Option<&str>,
+    limit: usize,
+) -> Vec<Span<'static>> {
+    let (shown, cut) = clip(content, limit);
+    let search = query_lower.and_then(|query| search_range(shown, query));
+    let mut parts = render_content(theme, lang, shown, spans, emph, emph_bg, sel, search);
+    if cut > 0 {
+        parts.push(Span::styled(
+            format!(" … +{} bytes", grouped(cut)),
+            Style::default().fg(theme.muted),
+        ));
+    }
+    parts
 }
 
 /// Split `content` into segments along the syntax spans (foreground),
 /// the emphasis ranges (background on the exact changed bytes), and the
-/// search hit (accented foreground). Shared with the peek overlay.
+/// search hit (accented foreground). `spans` and `emph` are each ordered
+/// and non-overlapping, and may run past `content` (a clipped line):
+/// both walks stop at its end, so the cost follows what is shown.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn render_content(
+fn render_content(
     theme: &Theme,
     lang: Option<&HashMap<String, Color>>,
     content: &str,
@@ -494,35 +598,53 @@ pub(super) fn render_content(
     sel: Option<(usize, usize)>,
     search: Option<(usize, usize)>,
 ) -> Vec<Span<'static>> {
+    let len = content.len();
+    let spans = &spans[..spans.partition_point(|span| span.start < len)];
+    let emph = &emph[..emph.partition_point(|range| range.0 < len)];
     let mut bounds: Vec<usize> = Vec::with_capacity(spans.len() * 2 + emph.len() * 2 + 6);
     bounds.push(0);
-    bounds.push(content.len());
+    bounds.push(len);
     for span in spans {
-        bounds.push(span.start.min(content.len()));
-        bounds.push(span.end.min(content.len()));
+        bounds.push(span.start.min(len));
+        bounds.push(span.end.min(len));
     }
     for &(start, end) in emph {
-        bounds.push(start.min(content.len()));
-        bounds.push(end.min(content.len()));
+        bounds.push(start.min(len));
+        bounds.push(end.min(len));
     }
     for range in [sel, search].into_iter().flatten() {
-        bounds.push(range.0.min(content.len()));
-        bounds.push(range.1.min(content.len()));
+        bounds.push(range.0.min(len));
+        bounds.push(range.1.min(len));
     }
     bounds.sort_unstable();
     bounds.dedup();
 
     let mut parts = Vec::with_capacity(bounds.len());
+    // Segments come in order, so each list is walked once: the cursor
+    // rests on the first range that hasn't ended before the segment.
+    let (mut span_at, mut emph_at) = (0, 0);
     for pair in bounds.windows(2) {
         let (start, end) = (pair[0], pair[1]);
         let Some(text) = content.get(start..end) else {
             continue; // not on char boundaries; skip this segment
         };
         let mut style = Style::default();
-        if let Some(span) = spans.iter().find(|s| s.start <= start && end <= s.end) {
+        while spans.get(span_at).is_some_and(|span| span.end <= start) {
+            span_at += 1;
+        }
+        if let Some(span) = spans.get(span_at)
+            && span.start <= start
+            && end <= span.end
+        {
             style = style.patch(token_style(theme, lang, span.token));
         }
-        if emph.iter().any(|&(s, e)| s <= start && end <= e) {
+        while emph.get(emph_at).is_some_and(|range| range.1 <= start) {
+            emph_at += 1;
+        }
+        if emph
+            .get(emph_at)
+            .is_some_and(|&(s, e)| s <= start && end <= e)
+        {
             style = style.bg(emph_bg);
         }
         // The search hit overrides syntax color…
@@ -536,6 +658,11 @@ pub(super) fn render_content(
         parts.push(Span::styled(text.to_string(), style));
     }
     parts
+}
+
+/// A byte count as megabytes, for the withheld-file row.
+fn megabytes(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
 }
 
 /// One Dark syntax palette (onedarkpro's `onedark_dark` hex values), soft
@@ -582,6 +709,157 @@ mod tests {
 
     fn starts(rows: &[(Line<'static>, usize)]) -> Vec<usize> {
         rows.iter().map(|(_, start)| *start).collect()
+    }
+
+    /// `count` adjacent 2-byte tokens with a 1-byte gap after each.
+    fn tokens(count: usize) -> (String, Vec<HighlightSpan>) {
+        let spans = (0..count)
+            .map(|i| HighlightSpan {
+                start: i * 3,
+                end: i * 3 + 2,
+                token: if i % 2 == 0 {
+                    TokenKind::Keyword
+                } else {
+                    TokenKind::String
+                },
+            })
+            .collect();
+        ("ab ".repeat(count), spans)
+    }
+
+    /// What [`render_content`] must produce, written the obvious way:
+    /// every segment looks its span and emphasis up from scratch.
+    fn reference(
+        theme: &Theme,
+        content: &str,
+        spans: &[HighlightSpan],
+        emph: &[(usize, usize)],
+    ) -> Vec<(String, Style)> {
+        let mut bounds = vec![0, content.len()];
+        bounds.extend(spans.iter().flat_map(|s| [s.start, s.end]));
+        bounds.extend(emph.iter().flat_map(|&(s, e)| [s, e]));
+        bounds.retain(|&at| at <= content.len());
+        bounds.sort_unstable();
+        bounds.dedup();
+        bounds
+            .windows(2)
+            .map(|pair| {
+                let (start, end) = (pair[0], pair[1]);
+                let mut style = Style::default();
+                if let Some(span) = spans.iter().find(|s| s.start <= start && end <= s.end) {
+                    style = style.patch(token_style(theme, None, span.token));
+                }
+                if emph.iter().any(|&(s, e)| s <= start && end <= e) {
+                    style = style.bg(Color::Red);
+                }
+                (content[start..end].to_string(), style)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_single_pass_styles_exactly_like_a_lookup_per_segment() {
+        let theme = Theme::default();
+        let (content, spans) = tokens(40);
+        // Emphasis inside a token, across tokens, and in a gap.
+        let emph = [(1, 2), (6, 14), (20, 21), (60, 75)];
+        let parts = render_content(
+            &theme,
+            None,
+            &content,
+            &spans,
+            &emph,
+            Color::Red,
+            None,
+            None,
+        );
+        let got: Vec<(String, Style)> = parts
+            .iter()
+            .map(|span| (span.content.to_string(), span.style))
+            .collect();
+        assert_eq!(got, reference(&theme, &content, &spans, &emph));
+    }
+
+    #[test]
+    fn a_line_of_a_hundred_thousand_tokens_renders_in_linear_time() {
+        let theme = Theme::default();
+        let (content, spans) = tokens(100_000);
+        let started = std::time::Instant::now();
+        let parts = render_content(
+            &theme,
+            None,
+            &content,
+            &spans,
+            &[],
+            Color::Reset,
+            None,
+            None,
+        );
+        // Looking each segment's span up from scratch is 10^10 steps
+        // here — minutes. One pass is milliseconds, even unoptimized.
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(parts.len(), 200_000);
+    }
+
+    #[test]
+    fn a_huge_line_renders_only_what_the_pane_can_show() {
+        let theme = Theme::default();
+        let (content, spans) = tokens(700_000); // 2.1 MB
+        let limit = visible_chars(200, 60);
+        let started = std::time::Instant::now();
+        for _ in 0..50 {
+            render_clipped(
+                &theme,
+                None,
+                &content,
+                &spans,
+                &[],
+                Color::Reset,
+                None,
+                None,
+                limit,
+            );
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+
+        let parts = render_clipped(
+            &theme,
+            None,
+            &content,
+            &spans,
+            &[],
+            Color::Reset,
+            None,
+            None,
+            limit,
+        );
+        let (note, shown) = parts.split_last().unwrap();
+        let chars: usize = shown.iter().map(|span| span.content.chars().count()).sum();
+        assert_eq!(chars, limit);
+        assert_eq!(
+            note.content,
+            format!(" … +{} bytes", grouped(content.len() - limit))
+        );
+    }
+
+    #[test]
+    fn the_gutter_widens_for_the_whole_view_once_its_numbers_need_it() {
+        assert_eq!(code_gutter(0), 6);
+        assert_eq!(code_gutter(9_999), 6);
+        assert_eq!(code_gutter(10_000), 7);
+        assert_eq!(code_gutter(720_002), 8);
+        // Every row takes the view's columns, whatever its own number.
+        assert_eq!(gutter_number(Some(7), 8), "     7 ");
+        assert_eq!(gutter_number(Some(720_002), 8), "720002 ");
+        assert_eq!(gutter_number(None, 6), "     ");
+    }
+
+    #[test]
+    fn clipping_lands_on_a_char_boundary_and_spares_short_lines() {
+        assert_eq!(clip("short", 80), ("short", 0));
+        assert_eq!(clip("日本語は広い", 6), ("日本語は広い", 0));
+        // Each char is 3 bytes: two chars in, twelve bytes left out.
+        assert_eq!(clip("日本語は広い", 2), ("日本", 12));
     }
 
     #[test]
